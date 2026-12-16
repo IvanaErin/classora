@@ -1,0 +1,4549 @@
+import { Feather } from "@expo/vector-icons";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import * as Clipboard from "expo-clipboard";
+import * as DocumentPicker from "expo-document-picker";
+import { router, useLocalSearchParams } from "expo-router";
+import { useEffect, useMemo, useState } from "react";
+import {
+  ActivityIndicator,
+  Alert,
+  Linking,
+  Modal,
+  Platform,
+  Pressable,
+  ScrollView,
+  Share,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
+
+const API_URL = "http://127.0.0.1:8000/api";
+
+type Classroom = {
+  id: number;
+  class_name: string;
+  subject: string;
+  section: string;
+  level: string;
+  description?: string | null;
+  class_code: string;
+  user_id: number;
+};
+
+type User = {
+  id?: number;
+  name?: string;
+  email?: string;
+};
+
+type Material = {
+  id: number;
+  classroom_id?: number;
+  uploaded_by?: number;
+  original_name: string;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+  created_at?: string;
+};
+
+type ChatMessage = {
+  id: string;
+  senderId: number;
+  text: string;
+  createdAt: string;
+};
+
+type AppNotification = {
+  id: string;
+  type?: string;
+  data: {
+    event_type?: string;
+    title?: string;
+    message?: string;
+    // Laravel notification payloads may use snake_case or camelCase.
+    classroom_id?: number | string | null;
+    classroomId?: number | string | null;
+    related_id?: number | string | null;
+    announcement_id?: number | string | null;
+    activity_id?: number | string | null;
+    material_id?: number | string | null;
+    file_id?: number | string | null;
+    created_at?: string;
+    [key: string]: unknown;
+  };
+  read_at?: string | null;
+  created_at?: string;
+};
+
+type Conversation = {
+  user: User;
+  latest_message?: {
+    body?: string;
+    sender_id?: number;
+    created_at?: string;
+  };
+  unread_count: number;
+};
+
+type Panel =
+  | "home"
+  | "classroom"
+  | "grading"
+  | "notifications"
+  | "messages"
+  | "materials"
+  | "people"
+  | "settings";
+
+type DashboardActivity = {
+  id: number;
+  title: string;
+  description?: string;
+  due_date?: string;
+  status?: "upcoming" | "completed";
+  created_at?: string;
+  // Returned by the activities API after student submissions are implemented.
+  attachment_original_name?: string | null;
+  attachment_download_url?: string | null;
+  attachment_url?: string | null;
+  attachment_size?: number | null;
+  submitted_count?: number;
+  my_submission?: ActivitySubmission | null;
+};
+
+type ActivitySubmission = {
+  id: number;
+  classroom_activity_id: number;
+  user_id: number;
+  original_name: string;
+  download_url?: string;
+  submitted_at: string;
+  grade?: number | string | null;
+  feedback?: string | null;
+  graded_at?: string | null;
+  status?: string | null;
+  student?: { id?: number; name?: string; email?: string };
+};
+
+type ClassroomAnnouncement = {
+  id: number;
+  title: string;
+  body: string;
+  created_at?: string;
+  user?: { id: number; name?: string };
+};
+
+const cardColors = [
+  "#397DB4",
+  "#398F78",
+  "#7760A8",
+  "#B36D86",
+  "#526D83",
+  "#A87945",
+];
+
+export default function ClassroomScreen() {
+  const { id } = useLocalSearchParams<{ id: string }>();
+
+  const [classroom, setClassroom] = useState<Classroom | null>(null);
+  const [user, setUser] = useState<User | null>(null);
+  const [classrooms, setClassrooms] = useState<Classroom[]>([]);
+  const [members, setMembers] = useState<User[]>([]);
+  const [materials, setMaterials] = useState<Material[]>([]);
+  const [announcements, setAnnouncements] = useState<ClassroomAnnouncement[]>([]);
+  const [activities, setActivities] = useState<DashboardActivity[]>([]);
+  const [contentLoading, setContentLoading] = useState(false);
+  const [savingPost, setSavingPost] = useState(false);
+  const [announcementModalVisible, setAnnouncementModalVisible] = useState(false);
+  const [showAllAnnouncements, setShowAllAnnouncements] = useState(false);
+  const [selectedAnnouncement, setSelectedAnnouncement] = useState<ClassroomAnnouncement | null>(null);
+  const [activityModalVisible, setActivityModalVisible] = useState(false);
+  const [announcementTitle, setAnnouncementTitle] = useState("");
+  const [announcementBody, setAnnouncementBody] = useState("");
+  const [activityTitle, setActivityTitle] = useState("");
+  const [activityDescription, setActivityDescription] = useState("");
+  const [activityDueDate, setActivityDueDate] = useState("");
+  const [activityAttachment, setActivityAttachment] = useState<DocumentPicker.DocumentPickerAsset | null>(null);
+  const [selectedActivity, setSelectedActivity] = useState<DashboardActivity | null>(null);
+  const [removeExistingAttachment, setRemoveExistingAttachment] = useState(false);
+  const [submissionFile, setSubmissionFile] = useState<DocumentPicker.DocumentPickerAsset | null>(null);
+  const [mySubmission, setMySubmission] = useState<ActivitySubmission | null>(null);
+  const [submissionSaving, setSubmissionSaving] = useState(false);
+  const [gradingClassroomId, setGradingClassroomId] = useState<number | null>(null);
+  const [gradingActivity, setGradingActivity] = useState<DashboardActivity | null>(null);
+  const [gradingSubmissions, setGradingSubmissions] = useState<ActivitySubmission[]>([]);
+  const [gradingLoading, setGradingLoading] = useState(false);
+  const [selectedGradingSubmission, setSelectedGradingSubmission] = useState<ActivitySubmission | null>(null);
+  const [gradeValue, setGradeValue] = useState("");
+  const [gradeFeedback, setGradeFeedback] = useState("");
+  const [gradeSaving, setGradeSaving] = useState(false);
+
+  const [loading, setLoading] = useState(true);
+  const [sidebarLoading, setSidebarLoading] = useState(false);
+  const [materialsLoading, setMaterialsLoading] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [error, setError] = useState("");
+
+  const [selectedSubjectId, setSelectedSubjectId] = useState(Number(id));
+  const [activePanel, setActivePanel] = useState<Panel>("home");
+
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [peopleExpanded, setPeopleExpanded] = useState(false);
+  const [materialsExpanded, setMaterialsExpanded] = useState(false);
+  const [settingsExpanded, setSettingsExpanded] = useState(false);
+
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [selectedMenuId, setSelectedMenuId] = useState<number | null>(null);
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+
+  const [chatRecipient, setChatRecipient] = useState<User | null>(null);
+  const [messageDraft, setMessageDraft] = useState("");
+  const [chatMessages, setChatMessages] = useState<
+    Record<number, ChatMessage[]>
+  >({});
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [notificationCount, setNotificationCount] = useState(0);
+  const [notificationsLoading, setNotificationsLoading] = useState(false);
+  const [notificationError, setNotificationError] = useState("");
+  const [selectedNotification, setSelectedNotification] = useState<AppNotification | null>(null);
+  const [notificationDetail, setNotificationDetail] = useState<any>(null);
+  const [notificationDetailLoading, setNotificationDetailLoading] = useState(false);
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [unreadPeopleCount, setUnreadPeopleCount] = useState(0);
+  const [messagesLoading, setMessagesLoading] = useState(false);
+  const [sendingMessage, setSendingMessage] = useState(false);
+
+  const [selectedMaterial, setSelectedMaterial] = useState<Material | null>(
+    null
+  );
+  const [aiModalVisible, setAiModalVisible] = useState(false);
+  const [aiModalMode, setAiModalMode] = useState<
+    "questions" | "quiz" | null
+  >(null);
+
+  // Calendar state
+  const [calendarDate, setCalendarDate] = useState(new Date());
+  const [selectedCalendarDate, setSelectedCalendarDate] = useState(new Date());
+
+  const selectedSubject = useMemo(
+    () =>
+      classrooms.find((item) => item.id === selectedSubjectId) || classroom,
+    [classrooms, selectedSubjectId, classroom]
+  );
+
+  const isInstructor =
+    !!selectedSubject &&
+    !!user?.id &&
+    Number(selectedSubject.user_id) === Number(user.id);
+
+  const activeChatMessages = chatRecipient?.id
+    ? chatMessages[chatRecipient.id] || []
+    : [];
+
+  // A student sees graded activities under Completed Activities only.
+  // Instructors continue to see every activity they posted.
+  const isActivityGraded = (activity: DashboardActivity) => {
+    const submission = activity.my_submission;
+    return !!submission && (
+      (submission.grade !== undefined && submission.grade !== null && String(submission.grade).trim() !== "") ||
+      !!submission.graded_at ||
+      submission.status === "graded"
+    );
+  };
+  const completedActivities = isInstructor
+    ? []
+    : activities.filter(isActivityGraded);
+  const postedActivities = isInstructor
+    ? activities
+    : activities.filter((activity) => !isActivityGraded(activity));
+  const startOfToday = new Date();
+  startOfToday.setHours(0, 0, 0, 0);
+  const upcomingDeadlines = activities
+    .filter((item) => item.due_date && new Date(item.due_date).getTime() >= startOfToday.getTime())
+    .sort((a, b) => new Date(a.due_date || "").getTime() - new Date(b.due_date || "").getTime());
+  const studentMembers = members.filter(
+    (member) => Number(member.id) !== Number(selectedSubject?.user_id)
+  );
+  const totalStudents = studentMembers.length;
+
+  useEffect(() => {
+    setSelectedSubjectId(Number(id));
+    setActivePanel("home");
+    loadClassroom();
+    loadClassrooms();
+  }, [id]);
+
+  // Keep inbox badges and notifications fresh while the classroom is open.
+  useEffect(() => {
+    if (!user?.id) return;
+    const refreshInbox = () => {
+      loadNotifications();
+      loadConversations();
+    };
+    refreshInbox();
+    const timer = setInterval(refreshInbox, 5000);
+    return () => clearInterval(timer);
+  }, [user?.id]);
+
+  // Load the selected classroom's members and documents.
+  // The ID dependency prevents unrelated state changes from
+  // repeatedly triggering the requests.
+  useEffect(() => {
+    if (!selectedSubjectId) return;
+
+    loadMembers(selectedSubjectId);
+    loadMaterials(selectedSubjectId);
+    loadClassroomPosts(selectedSubjectId);
+  }, [selectedSubjectId]);
+
+  async function getHeaders() {
+    const token = await AsyncStorage.getItem("auth_token");
+
+    if (!token) {
+      throw new Error("Your session has expired. Please log in again.");
+    }
+
+    return {
+      Accept: "application/json",
+      Authorization: `Bearer ${token}`,
+    };
+  }
+
+  async function loadNotifications() {
+    setNotificationsLoading(true);
+    setNotificationError("");
+    try {
+      const headers = await getHeaders();
+      const response = await fetch(`${API_URL}/notifications`, { headers });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data.message || `Unable to load notifications (HTTP ${response.status}).`);
+      }
+
+      // Support both a plain array and Laravel's paginated response shape.
+      const payload = data.notifications ?? data.data ?? [];
+      const notificationData: AppNotification[] = Array.isArray(payload)
+        ? payload
+        : Array.isArray(payload?.data) ? payload.data : [];
+      setNotifications(notificationData);
+      setNotificationCount(Number(
+        data.unread_count ?? notificationData.filter((item) => !item.read_at).length
+      ));
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Unable to load notifications.";
+      setNotificationError(message);
+      console.error("Notification loading error:", err);
+    } finally {
+      setNotificationsLoading(false);
+    }
+  }
+
+  async function loadConversations() {
+    try {
+      const headers = await getHeaders();
+      const response = await fetch(`${API_URL}/messages/conversations`, { headers });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Unable to load messages.");
+      setConversations(data.conversations || []);
+      setUnreadPeopleCount(Number(data.unread_people_count || 0));
+    } catch (err) {
+      console.error("Conversation loading error:", err);
+    }
+  }
+
+  async function openConversation(member: User) {
+    if (!member.id || member.id === user?.id) return;
+    setChatRecipient(member);
+    setMessageDraft("");
+    setMessagesLoading(true);
+    try {
+      const headers = await getHeaders();
+      const response = await fetch(`${API_URL}/messages/${member.id}`, { headers });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Unable to load this conversation.");
+      const mappedMessages: ChatMessage[] = (data.messages || []).map((item: any) => ({
+        id: String(item.id),
+        senderId: Number(item.sender_id),
+        text: item.body || "",
+        createdAt: item.created_at
+          ? new Date(item.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+          : "",
+      }));
+      setChatMessages((previous) => ({ ...previous, [member.id as number]: mappedMessages }));
+      await Promise.all([loadConversations(), loadNotifications()]);
+    } catch (err) {
+      Alert.alert("Message error", err instanceof Error ? err.message : "Unable to load conversation.");
+    } finally {
+      setMessagesLoading(false);
+    }
+  }
+
+  async function refreshActiveConversation(userId: number) {
+    try {
+      const headers = await getHeaders();
+      const response = await fetch(`${API_URL}/messages/${userId}`, { headers });
+      const data = await response.json();
+      if (!response.ok) return;
+      const mappedMessages: ChatMessage[] = (data.messages || []).map((item: any) => ({
+        id: String(item.id),
+        senderId: Number(item.sender_id),
+        text: item.body || "",
+        createdAt: item.created_at
+          ? new Date(item.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+          : "",
+      }));
+      setChatMessages((previous) => ({ ...previous, [userId]: mappedMessages }));
+    } catch (err) {
+      console.error("Active conversation refresh error:", err);
+    }
+  }
+
+  useEffect(() => {
+    if (!chatRecipient?.id) return;
+    const refresh = () => void refreshActiveConversation(chatRecipient.id as number);
+    const timer = setInterval(refresh, 4000);
+    return () => clearInterval(timer);
+  }, [chatRecipient?.id]);
+
+  async function openNotificationDetails(notification: AppNotification) {
+    setSelectedNotification(notification);
+    setNotificationDetail(null);
+    setNotificationDetailLoading(true);
+
+    if (!notification.read_at) {
+      try {
+        const headers = await getHeaders();
+        const readResponse = await fetch(`${API_URL}/notifications/${notification.id}/read`, {
+          method: "PATCH",
+          headers,
+        });
+        if (readResponse.ok) {
+          setNotifications((previous) => previous.map((item) =>
+            item.id === notification.id ? { ...item, read_at: new Date().toISOString() } : item
+          ));
+          setNotificationCount((count) => Math.max(0, count - 1));
+        }
+      } catch (err) {
+        console.error("Unable to mark notification read:", err);
+      }
+    }
+
+    try {
+      const headers = await getHeaders();
+      const notificationData = notification.data || ({} as AppNotification["data"]);
+      const classroomId = Number(notificationData.classroom_id || notificationData.classroomId);
+      const relatedId = Number(
+        notificationData.related_id ||
+        notificationData.announcement_id ||
+        notificationData.activity_id ||
+        notificationData.material_id ||
+        notificationData.file_id
+      );
+      const eventType = String(notificationData.event_type || notification.type || "").toLowerCase();
+      let detail: any = null;
+
+      const extractRows = (payload: any, key: string) => {
+        const value = payload?.[key] ?? payload?.data ?? [];
+        if (Array.isArray(value)) return value;
+        if (Array.isArray(value?.data)) return value.data;
+        return [];
+      };
+
+      if (classroomId && eventType.includes("announcement") && relatedId) {
+        const response = await fetch(`${API_URL}/classrooms/${classroomId}/announcements`, { headers });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.message || `Unable to load announcement (HTTP ${response.status}).`);
+        detail = extractRows(payload, "announcements").find((row: any) => Number(row.id) === relatedId) ?? null;
+      } else if (classroomId && (eventType.includes("activity") || eventType.includes("grade")) && relatedId) {
+        const response = await fetch(`${API_URL}/classrooms/${classroomId}/activities`, { headers });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.message || `Unable to load activity (HTTP ${response.status}).`);
+        detail = extractRows(payload, "activities").find((row: any) => Number(row.id) === relatedId) ?? null;
+      } else if (classroomId && (eventType.includes("material") || eventType.includes("file")) && relatedId) {
+        const response = await fetch(`${API_URL}/classrooms/${classroomId}/materials`, { headers });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.message || `Unable to load file (HTTP ${response.status}).`);
+        detail = extractRows(payload, "materials").find((row: any) => Number(row.id) === relatedId) ?? null;
+      }
+
+      // Keep the notification's own context visible even if the original record
+      // is no longer available or the event has no related record ID.
+      setNotificationDetail(detail || {
+        title: notificationData.title || "Classroom update",
+        body: notificationData.message || "The original details are no longer available.",
+        description: notificationData.message || "",
+      });
+    } catch (err) {
+      console.error("Unable to load notification details:", err);
+      setNotificationDetail(null);
+    } finally {
+      setNotificationDetailLoading(false);
+    }
+  }
+
+  async function markAllNotificationsRead() {
+    try {
+      const headers = await getHeaders();
+      const response = await fetch(`${API_URL}/notifications/read-all`, {
+        method: "PATCH",
+        headers,
+      });
+      if (!response.ok) throw new Error("Unable to mark notifications as read.");
+      setNotifications((previous) => previous.map((item) => ({ ...item, read_at: new Date().toISOString() })));
+      setNotificationCount(0);
+    } catch (err) {
+      Alert.alert("Notifications", err instanceof Error ? err.message : "Unable to update notifications.");
+    }
+  }
+
+  async function loadClassroom() {
+    try {
+      setLoading(true);
+      setError("");
+
+      const savedUser = await AsyncStorage.getItem("user");
+
+      if (savedUser) {
+        setUser(JSON.parse(savedUser));
+      }
+
+      const headers = await getHeaders();
+
+      const response = await fetch(`${API_URL}/classrooms/${id}`, {
+        headers,
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.message || "Unable to load this classroom.");
+      }
+
+      setClassroom(data.classroom);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Unable to load classroom."
+      );
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function loadClassrooms() {
+    try {
+      setSidebarLoading(true);
+
+      const headers = await getHeaders();
+      const response = await fetch(`${API_URL}/classrooms`, { headers });
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.message || "Unable to load classes.");
+      }
+
+      setClassrooms(data.classrooms || []);
+    } catch (err) {
+      console.error("Class loading error:", err);
+    } finally {
+      setSidebarLoading(false);
+    }
+  }
+
+  async function loadMembers(classroomId: number) {
+    try {
+      const headers = await getHeaders();
+
+      const response = await fetch(
+        `${API_URL}/classrooms/${classroomId}/members`,
+        { headers }
+      );
+
+      const data = await response.json();
+
+      setMembers(response.ok ? data.members || [] : []);
+    } catch (err) {
+      console.error("Member loading error:", err);
+      setMembers([]);
+    }
+  }
+
+  async function loadMaterials(classroomId: number) {
+    try {
+      setMaterialsLoading(true);
+      setMaterials([]);
+
+      const headers = await getHeaders();
+
+      const response = await fetch(
+        `${API_URL}/classrooms/${classroomId}/materials`,
+        { headers }
+      );
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.message || "Unable to load materials.");
+      }
+
+      setMaterials(data.materials || []);
+    } catch (err) {
+      console.error("Material loading error:", err);
+      setMaterials([]);
+    } finally {
+      setMaterialsLoading(false);
+    }
+  }
+
+  async function loadClassroomPosts(classroomId: number) {
+    setContentLoading(true);
+    try {
+      const headers = await getHeaders();
+      // Load each feed independently: an announcements error must not hide activities.
+      const [announcementResult, activityResult] = await Promise.allSettled([
+        fetch(`${API_URL}/classrooms/${classroomId}/announcements`, { headers }),
+        fetch(`${API_URL}/classrooms/${classroomId}/activities`, { headers }),
+      ]);
+
+      if (announcementResult.status === "fulfilled") {
+        const response = announcementResult.value;
+        const data = await response.json();
+        if (response.ok) setAnnouncements(data.announcements || []);
+        else {
+          console.error("Announcements API error:", data.message || response.status);
+          setAnnouncements([]);
+        }
+      } else {
+        console.error("Announcements request failed:", announcementResult.reason);
+        setAnnouncements([]);
+      }
+
+      if (activityResult.status === "fulfilled") {
+        const response = activityResult.value;
+        const data = await response.json();
+        if (response.ok) {
+          const activityList: DashboardActivity[] = data.activities || [];
+          // The activities endpoint may not include the signed-in student's
+          // submission. Fetch it per activity so the grade appears after refresh.
+          const activitiesWithSubmissions = await Promise.all(
+            activityList.map(async (activity) => {
+              try {
+                const submissionResponse = await fetch(
+                  `${API_URL}/classrooms/${classroomId}/activities/${activity.id}/my-submission`,
+                  { headers }
+                );
+                if (!submissionResponse.ok) return { ...activity, my_submission: null };
+                const submissionData = await submissionResponse.json();
+                const rawSubmission = submissionData.submission || null;
+                if (!rawSubmission) return { ...activity, my_submission: null };
+                const normalizedSubmission: ActivitySubmission = {
+                  ...rawSubmission,
+                  classroom_activity_id: rawSubmission.classroom_activity_id ?? rawSubmission.activity_id ?? activity.id,
+                  original_name: rawSubmission.original_name ?? rawSubmission.file_original_name ?? "Submitted file",
+                };
+                return { ...activity, my_submission: normalizedSubmission };
+              } catch (submissionError) {
+                console.error(`Unable to load submission for activity ${activity.id}:`, submissionError);
+                return { ...activity, my_submission: null };
+              }
+            })
+          );
+          setActivities(activitiesWithSubmissions);
+        } else {
+          console.error("Activities API error:", data.message || response.status);
+          setActivities([]);
+        }
+      } else {
+        console.error("Activities request failed:", activityResult.reason);
+        setActivities([]);
+      }
+    } catch (err) {
+      console.error("Classroom posts loading error:", err);
+      setAnnouncements([]);
+      setActivities([]);
+    } finally {
+      setContentLoading(false);
+    }
+  }
+
+  async function createAnnouncement() {
+    if (!selectedSubject || !announcementTitle.trim() || !announcementBody.trim()) {
+      Alert.alert("Missing information", "Enter an announcement title and message.");
+      return;
+    }
+    if (!isInstructor) return;
+    try {
+      setSavingPost(true);
+      const headers = await getHeaders();
+      const response = await fetch(`${API_URL}/classrooms/${selectedSubject.id}/announcements`, {
+        method: "POST", headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ title: announcementTitle.trim(), body: announcementBody.trim() }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Unable to publish announcement.");
+      setAnnouncementTitle(""); setAnnouncementBody(""); setAnnouncementModalVisible(false);
+      await loadClassroomPosts(selectedSubject.id);
+      Alert.alert("Published", "Your announcement is now visible to classroom members.");
+    } catch (err) {
+      Alert.alert("Unable to publish", err instanceof Error ? err.message : "Please try again.");
+    } finally { setSavingPost(false); }
+  }
+
+  async function pickActivityAttachment() {
+    try {
+      const result = await DocumentPicker.getDocumentAsync({
+        type: [
+          "application/pdf",
+          "application/msword",
+          "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          "application/vnd.ms-powerpoint",
+          "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+          "text/plain",
+          "image/*",
+        ],
+        copyToCacheDirectory: true,
+        multiple: false,
+      });
+      if (result.canceled || !result.assets?.length) return;
+      const file = result.assets[0];
+      if (file.size && file.size > 20 * 1024 * 1024) {
+        Alert.alert("File too large", "Please choose a file smaller than 20 MB.");
+        return;
+      }
+      setActivityAttachment(file);
+    } catch (err) {
+      Alert.alert("Unable to select file", err instanceof Error ? err.message : "Please try again.");
+    }
+  }
+
+  async function openActivityAttachment(activity: DashboardActivity) {
+    // The Laravel activities endpoint returns attachment_download_url.
+    const downloadUrl = activity.attachment_download_url || activity.attachment_url;
+    if (!downloadUrl) {
+      Alert.alert("File unavailable", "The server did not return a download link for this activity file.");
+      return;
+    }
+    try {
+      const headers = await getHeaders();
+      const response = await fetch(downloadUrl, { headers });
+      if (!response.ok) {
+        throw new Error(`The file could not be downloaded (HTTP ${response.status}).`);
+      }
+      if (Platform.OS === "web") {
+        const blob = await response.blob();
+        const objectUrl = URL.createObjectURL(blob);
+        await Linking.openURL(objectUrl);
+        // Keep the temporary URL alive briefly so the browser can open it.
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+      } else {
+        Alert.alert("File received", "The file was retrieved. Add the native file-saving/sharing flow to open it on this device.");
+      }
+    } catch (err) {
+      Alert.alert("Unable to open file", err instanceof Error ? err.message : "Please try again or contact your instructor.");
+    }
+  }
+
+  // Reuse the activity's selected attachment in the classroom Materials library.
+  // The existing Laravel /materials endpoint stores it as a normal class material.
+  async function saveActivityAttachmentToMaterials(
+    classroomId: number,
+    asset: DocumentPicker.DocumentPickerAsset
+  ): Promise<boolean> {
+    try {
+      const formData = new FormData();
+      const browserFile = (asset as DocumentPicker.DocumentPickerAsset & { file?: File }).file;
+
+      if (Platform.OS === "web") {
+        let fileToUpload: Blob;
+        if (browserFile) {
+          fileToUpload = browserFile;
+        } else {
+          const fileResponse = await fetch(asset.uri);
+          if (!fileResponse.ok) throw new Error("Unable to read the selected file.");
+          fileToUpload = await fileResponse.blob();
+        }
+        formData.append("file", fileToUpload, asset.name);
+      } else {
+        formData.append("file", {
+          uri: asset.uri,
+          name: asset.name,
+          type: asset.mimeType || "application/octet-stream",
+        } as any);
+      }
+
+      const headers = await getHeaders();
+      const response = await fetch(`${API_URL}/classrooms/${classroomId}/materials`, {
+        method: "POST",
+        headers,
+        body: formData,
+      });
+      const responseText = await response.text();
+      let data: any = {};
+      try { data = responseText ? JSON.parse(responseText) : {}; } catch { /* handled below */ }
+      if (!response.ok) {
+        throw new Error(data.message || `Materials upload failed (HTTP ${response.status}).`);
+      }
+      return true;
+    } catch (error) {
+      console.error("Could not copy activity attachment to Class Materials:", error);
+      return false;
+    }
+  }
+
+  async function createActivity() {
+    if (!selectedSubject || !activityTitle.trim() || !activityDescription.trim()) {
+      Alert.alert("Missing information", "Enter an activity title and instructions.");
+      return;
+    }
+    if (!isInstructor) return;
+    if (activityDueDate.trim() && !/^\d{4}-\d{2}-\d{2}$/.test(activityDueDate.trim())) {
+      Alert.alert("Invalid due date", "Use YYYY-MM-DD format, for example 2026-12-20.");
+      return;
+    }
+    try {
+      setSavingPost(true);
+      const headers = await getHeaders();
+      const formData = new FormData();
+      formData.append("title", activityTitle.trim());
+      formData.append("description", activityDescription.trim());
+      formData.append("due_date", activityDueDate.trim());
+      if (activityAttachment) {
+        // Expo DocumentPicker returns a real File object on web, but a URI
+        // descriptor on native platforms. FormData must receive the real
+        // browser File when running in the web app.
+        const browserFile = (activityAttachment as DocumentPicker.DocumentPickerAsset & { file?: File }).file;
+        if (Platform.OS === "web" && browserFile) {
+          formData.append("attachment", browserFile, activityAttachment.name);
+        } else {
+          formData.append("attachment", {
+            uri: activityAttachment.uri,
+            name: activityAttachment.name,
+            type: activityAttachment.mimeType || "application/octet-stream",
+          } as any);
+        }
+      }
+      // Do not set Content-Type manually: fetch adds the multipart boundary.
+      const response = await fetch(`${API_URL}/classrooms/${selectedSubject.id}/activities`, {
+        method: "POST",
+        headers,
+        body: formData,
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Unable to publish activity.");
+
+      // Every file attached to a newly published activity is also saved in
+      // this classroom's Class Materials library for student study tools.
+      const attachmentSavedToMaterials = activityAttachment
+        ? await saveActivityAttachmentToMaterials(selectedSubject.id, activityAttachment)
+        : true;
+
+      setActivityTitle("");
+      setActivityDescription("");
+      setActivityDueDate("");
+      setActivityAttachment(null);
+      setActivityModalVisible(false);
+      await Promise.all([
+        loadClassroomPosts(selectedSubject.id),
+        loadMaterials(selectedSubject.id),
+      ]);
+      Alert.alert(
+        "Activity published",
+        activityAttachment
+          ? attachmentSavedToMaterials
+            ? "Your activity was published, and its attached file was also saved in Class Materials for students to study."
+            : "Your activity was published, but its file could not be copied to Class Materials. Please upload it there separately."
+          : "Students in this classroom can now view the activity and deadline."
+      );
+    } catch (err) {
+      Alert.alert("Unable to publish", err instanceof Error ? err.message : "Please try again.");
+    } finally {
+      setSavingPost(false);
+    }
+  }
+
+  async function openActivity(activity: DashboardActivity) {
+    setSelectedActivity(activity);
+    setSubmissionFile(null);
+    setMySubmission(null);
+    if (isInstructor || !selectedSubject) return;
+    try {
+      const headers = await getHeaders();
+      const response = await fetch(`${API_URL}/classrooms/${selectedSubject.id}/activities/${activity.id}/my-submission`, { headers });
+      const data = await response.json();
+      if (response.ok) setMySubmission(data.submission || null);
+      else if (response.status !== 404) console.error(data.message || "Unable to load submission.");
+    } catch (error) { console.error("Submission loading error:", error); }
+  }
+
+  async function pickSubmissionFile() {
+    try {
+      const result = await DocumentPicker.getDocumentAsync({
+        type: ["application/pdf", "application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/vnd.ms-powerpoint", "application/vnd.openxmlformats-officedocument.presentationml.presentation", "text/plain", "image/*"],
+        copyToCacheDirectory: true, multiple: false,
+      });
+      if (result.canceled || !result.assets?.length) return;
+      const file = result.assets[0];
+      if (file.size && file.size > 20 * 1024 * 1024) { Alert.alert("File too large", "Please choose a file smaller than 20 MB."); return; }
+      setSubmissionFile(file);
+    } catch (error) { Alert.alert("Unable to select file", error instanceof Error ? error.message : "Please try again."); }
+  }
+
+  async function submitActivityWork() {
+    if (!selectedSubject || !selectedActivity || !submissionFile) { Alert.alert("Choose a file", "Select your completed work before submitting."); return; }
+    try {
+      setSubmissionSaving(true);
+      const headers = await getHeaders();
+      const form = new FormData();
+      const browserFile = (submissionFile as DocumentPicker.DocumentPickerAsset & { file?: File }).file;
+      if (Platform.OS === "web" && browserFile) form.append("file", browserFile, submissionFile.name);
+      else form.append("file", { uri: submissionFile.uri, name: submissionFile.name, type: submissionFile.mimeType || "application/octet-stream" } as any);
+      const response = await fetch(`${API_URL}/classrooms/${selectedSubject.id}/activities/${selectedActivity.id}/submit`, { method: "POST", headers, body: form });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Unable to submit this activity.");
+      setMySubmission(data.submission || null);
+      setSubmissionFile(null);
+      await loadClassroomPosts(selectedSubject.id);
+      Alert.alert("Submitted", "Your activity has been turned in successfully.");
+    } catch (error) { Alert.alert("Submission failed", error instanceof Error ? error.message : "Please try again."); }
+    finally { setSubmissionSaving(false); }
+  }
+
+  function beginEditActivity(activity: DashboardActivity) {
+    if (!isInstructor) return;
+    setActivityTitle(activity.title || "");
+    setActivityDescription(activity.description || "");
+    setActivityDueDate(activity.due_date ? activity.due_date.slice(0, 10) : "");
+    setActivityAttachment(null);
+    setRemoveExistingAttachment(false);
+    setSelectedActivity(activity);
+    setActivityModalVisible(true);
+  }
+
+  async function updateActivity() {
+    if (!selectedSubject || !selectedActivity || !isInstructor) return;
+    if (!activityTitle.trim() || !activityDescription.trim()) {
+      Alert.alert("Missing information", "Enter an activity title and instructions.");
+      return;
+    }
+    if (activityDueDate.trim() && !/^\d{4}-\d{2}-\d{2}$/.test(activityDueDate.trim())) {
+      Alert.alert("Invalid due date", "Use YYYY-MM-DD format.");
+      return;
+    }
+    try {
+      setSavingPost(true);
+      const headers = await getHeaders();
+      const formData = new FormData();
+      formData.append("title", activityTitle.trim());
+      formData.append("description", activityDescription.trim());
+      formData.append("due_date", activityDueDate.trim());
+      if (removeExistingAttachment) formData.append("remove_attachment", "1");
+      if (activityAttachment) {
+        // Expo DocumentPicker returns a real File object on web, but a URI
+        // descriptor on native platforms. FormData must receive the real
+        // browser File when running in the web app.
+        const browserFile = (activityAttachment as DocumentPicker.DocumentPickerAsset & { file?: File }).file;
+        if (Platform.OS === "web" && browserFile) {
+          formData.append("attachment", browserFile, activityAttachment.name);
+        } else {
+          formData.append("attachment", {
+            uri: activityAttachment.uri,
+            name: activityAttachment.name,
+            type: activityAttachment.mimeType || "application/octet-stream",
+          } as any);
+        }
+      }
+      const response = await fetch(`${API_URL}/classrooms/${selectedSubject.id}/activities/${selectedActivity.id}`, {
+        method: "POST",
+        headers,
+        body: formData,
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Unable to update activity.");
+      setActivityModalVisible(false);
+      setSelectedActivity(null);
+      setActivityAttachment(null);
+      setRemoveExistingAttachment(false);
+      await loadClassroomPosts(selectedSubject.id);
+      Alert.alert("Updated", "The classroom activity has been updated.");
+    } catch (err) {
+      Alert.alert("Unable to update", err instanceof Error ? err.message : "Please try again.");
+    } finally {
+      setSavingPost(false);
+    }
+  }
+
+  function deleteActivity(activity: DashboardActivity) {
+    if (!selectedSubject || !isInstructor) return;
+    Alert.alert("Delete activity", `Delete “${activity.title}”? This cannot be undone.`, [
+      { text: "Cancel", style: "cancel" },
+      { text: "Delete", style: "destructive", onPress: async () => {
+        try {
+          const headers = await getHeaders();
+          const response = await fetch(`${API_URL}/classrooms/${selectedSubject.id}/activities/${activity.id}`, {
+            method: "DELETE", headers,
+          });
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.message || "Unable to delete activity.");
+          setSelectedActivity(null);
+          await loadClassroomPosts(selectedSubject.id);
+          Alert.alert("Deleted", "The activity has been deleted.");
+        } catch (err) {
+          Alert.alert("Unable to delete", err instanceof Error ? err.message : "Please try again.");
+        }
+      } },
+    ]);
+  }
+
+  async function uploadMaterial() {
+    if (!selectedSubject) return;
+
+    if (!isInstructor) {
+      Alert.alert(
+        "Students cannot upload",
+        "Only the instructor who created this classroom can upload class materials."
+      );
+      return;
+    }
+
+    try {
+      const result = await DocumentPicker.getDocumentAsync({
+        type: [
+          "application/pdf",
+          "application/msword",
+          "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          "application/vnd.ms-powerpoint",
+          "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+          "text/plain",
+        ],
+        copyToCacheDirectory: true,
+        multiple: false,
+      });
+
+      if (result.canceled || !result.assets?.length) return;
+
+      const file = result.assets[0];
+      const formData = new FormData();
+
+      const browserFile = (file as DocumentPicker.DocumentPickerAsset & { file?: File }).file;
+      if (Platform.OS === "web" && browserFile) {
+        formData.append("file", browserFile, file.name);
+      } else if (Platform.OS === "web") {
+        const fileResponse = await fetch(file.uri);
+        if (!fileResponse.ok) throw new Error("Unable to read the selected file.");
+        formData.append("file", await fileResponse.blob(), file.name);
+      } else {
+        formData.append("file", {
+          uri: file.uri,
+          name: file.name,
+          type: file.mimeType || "application/octet-stream",
+        } as any);
+      }
+
+      setUploading(true);
+
+      const headers = await getHeaders();
+
+      const response = await fetch(
+        `${API_URL}/classrooms/${selectedSubject.id}/materials`,
+        {
+          method: "POST",
+          headers,
+          body: formData,
+        }
+      );
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.message || "Unable to upload this file.");
+      }
+
+      Alert.alert(
+        "Upload successful",
+        `${file.name} was added to ${selectedSubject.class_name}.`
+      );
+
+      await loadMaterials(selectedSubject.id);
+    } catch (err) {
+      Alert.alert(
+        "Upload failed",
+        err instanceof Error ? err.message : "Unable to upload this file."
+      );
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function loadGradingSubmissions(classroomId: number, activity: DashboardActivity) {
+    try {
+      setGradingLoading(true);
+      setGradingSubmissions([]);
+      setSelectedGradingSubmission(null);
+      const headers = await getHeaders();
+      const response = await fetch(`${API_URL}/classrooms/${classroomId}/activities/${activity.id}/submissions`, { headers });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Unable to load student submissions.");
+      setGradingSubmissions(data.submissions || []);
+      setGradingActivity(activity);
+    } catch (error) {
+      Alert.alert("Unable to load submissions", error instanceof Error ? error.message : "Please try again.");
+    } finally {
+      setGradingLoading(false);
+    }
+  }
+
+  async function saveStudentGrade() {
+    if (!gradingClassroomId || !gradingActivity || !selectedGradingSubmission) return;
+    const numericGrade = Number(gradeValue);
+    if (gradeValue.trim() === "" || !Number.isFinite(numericGrade) || numericGrade < 0 || numericGrade > 100) {
+      Alert.alert("Invalid grade", "Enter a percentage from 0 to 100.");
+      return;
+    }
+    try {
+      setGradeSaving(true);
+      const headers = await getHeaders();
+      const response = await fetch(`${API_URL}/classrooms/${gradingClassroomId}/activities/${gradingActivity.id}/submissions/${selectedGradingSubmission.id}/grade`, {
+        method: "PUT",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ grade: numericGrade, feedback: gradeFeedback.trim() || null }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Unable to save this grade.");
+      const updated = data.submission || { ...selectedGradingSubmission, grade: numericGrade, feedback: gradeFeedback.trim(), status: "graded", graded_at: new Date().toISOString() };
+      setGradingSubmissions((current) => current.map((item) => item.id === updated.id ? updated : item));
+      setSelectedGradingSubmission(updated);
+      // Refresh the activity feed so the student's graded/completed state
+      // and grade are based on the saved server response.
+      await loadClassroomPosts(gradingClassroomId);
+      Alert.alert("Grade saved", "The student can now see this grade and feedback.");
+    } catch (error) {
+      Alert.alert("Unable to save grade", error instanceof Error ? error.message : "Please try again.");
+    } finally {
+      setGradeSaving(false);
+    }
+  }
+
+  async function openGradingSubmissionFile(submission: ActivitySubmission) {
+    if (!submission.download_url) {
+      Alert.alert("File unavailable", "The server did not return a download link.");
+      return;
+    }
+    try {
+      const headers = await getHeaders();
+      const response = await fetch(submission.download_url, { headers });
+      if (!response.ok) throw new Error("Unable to download the submitted file.");
+      if (Platform.OS === "web") {
+        const blob = await response.blob();
+        const objectUrl = URL.createObjectURL(blob);
+        await Linking.openURL(objectUrl);
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+      } else {
+        Alert.alert("File retrieved", "The submission was retrieved. A native file-sharing flow can be added for mobile devices.");
+      }
+    } catch (error) {
+      Alert.alert("Unable to open file", error instanceof Error ? error.message : "Please try again.");
+    }
+  }
+
+  function selectSubject(item: Classroom, panel: Panel = "materials") {
+    setClassroom(item);
+    setSelectedSubjectId(item.id);
+    setActivePanel(panel);
+    setSelectedMenuId(null);
+  }
+
+  // Opening a classroom card now opens the dashboard, not Class Materials.
+  function openSubjectCard(item: Classroom) {
+    selectSubject(item, "classroom");
+    setCalendarDate(new Date());
+  }
+
+  async function copyClassCode(item: Classroom) {
+    try {
+      await Clipboard.setStringAsync(item.class_code);
+      setSelectedMenuId(null);
+      Alert.alert("Copied!", "Class code copied successfully.");
+    } catch {
+      Alert.alert("Error", "Unable to copy class code.");
+    }
+  }
+
+  async function shareClassroom(item: Classroom) {
+    try {
+      await Share.share({
+        message:
+          `Join my Classora classroom!\n\n` +
+          `Class: ${item.class_name}\n` +
+          `Class code: ${item.class_code}\n\n` +
+          `Open Classora and enter the class code to join.`,
+      });
+    } catch {
+      Alert.alert("Error", "Unable to share classroom.");
+    }
+  }
+
+  function unenrollSubject(item: Classroom) {
+    if (Number(item.user_id) === Number(user?.id)) {
+      Alert.alert(
+        "Created Classroom",
+        "You created this classroom. Use the classroom management option to delete it instead."
+      );
+      return;
+    }
+
+    Alert.alert(
+      "Unenroll from Subject",
+      `Are you sure you want to leave ${item.class_name}?`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Unenroll",
+          style: "destructive",
+          onPress: () => {
+            Alert.alert(
+              "Not connected yet",
+              "The Laravel unenrollment endpoint still needs to be implemented."
+            );
+          },
+        },
+      ]
+    );
+  }
+
+  function openPrivateChat(member: User) {
+    void openConversation(member);
+  }
+
+  async function sendPrivateMessage() {
+    const recipientId = chatRecipient?.id;
+    const messageText = messageDraft.trim();
+
+    if (!recipientId || !messageText || !user?.id || sendingMessage) return;
+
+    setSendingMessage(true);
+    try {
+      const headers = await getHeaders();
+      const response = await fetch(`${API_URL}/messages`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ recipient_id: recipientId, body: messageText }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.message || "Your message could not be sent.");
+      }
+
+      setMessageDraft("");
+      await openConversation(chatRecipient as User);
+      await loadConversations();
+    } catch (err) {
+      Alert.alert("Message not sent", err instanceof Error ? err.message : "Please try again.");
+    } finally {
+      setSendingMessage(false);
+    }
+  }
+
+  function openMaterialAI(
+    material: Material,
+    mode: "questions" | "quiz"
+  ) {
+    setSelectedMaterial(material);
+    setAiModalMode(mode);
+    setAiModalVisible(true);
+  }
+
+  function closeAIModal() {
+    setAiModalVisible(false);
+    setAiModalMode(null);
+    setSelectedMaterial(null);
+  }
+
+  function logout() {
+    Alert.alert("Log Out", "Are you sure you want to log out?", [
+      { text: "Cancel", style: "cancel" },
+      {
+        text: "Log Out",
+        style: "destructive",
+        onPress: async () => {
+          await AsyncStorage.removeItem("auth_token");
+          await AsyncStorage.removeItem("user");
+          router.replace("/login");
+        },
+      },
+    ]);
+  }
+
+  // Calendar helpers
+  const calendarYear = calendarDate.getFullYear();
+  const calendarMonth = calendarDate.getMonth();
+
+  const monthName = calendarDate.toLocaleDateString("en-US", {
+    month: "long",
+    year: "numeric",
+  });
+
+  const firstDayOfMonth = new Date(
+    calendarYear,
+    calendarMonth,
+    1
+  ).getDay();
+
+  const daysInMonth = new Date(
+    calendarYear,
+    calendarMonth + 1,
+    0
+  ).getDate();
+
+  const calendarCells = [
+    ...Array(firstDayOfMonth).fill(null),
+    ...Array.from({ length: daysInMonth }, (_, index) => index + 1),
+  ];
+
+  function dateKey(value: string | Date) {
+    const date = value instanceof Date ? value : new Date(value);
+    if (Number.isNaN(date.getTime())) return "";
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  }
+
+  function activitiesForCalendarDay(day: number) {
+    const key = dateKey(new Date(calendarYear, calendarMonth, day));
+    return postedActivities.filter((activity) => activity.due_date && dateKey(activity.due_date) === key);
+  }
+
+  const selectedDayActivities = postedActivities.filter((activity) => activity.due_date && dateKey(activity.due_date) === dateKey(selectedCalendarDate));
+  const datedActivities = postedActivities.filter((activity) => !!activity.due_date);
+
+  const today = new Date();
+
+  function changeMonth(direction: number) {
+    setCalendarDate(
+      new Date(calendarYear, calendarMonth + direction, 1)
+    );
+  }
+
+  function isToday(day: number) {
+    return (
+      today.getDate() === day &&
+      today.getMonth() === calendarMonth &&
+      today.getFullYear() === calendarYear
+    );
+  }
+
+  if (loading) {
+    return (
+      <View style={styles.centered}>
+        <ActivityIndicator size="large" color="#6D28D9" />
+        <Text style={styles.muted}>Opening your classroom...</Text>
+      </View>
+    );
+  }
+
+  if (error || !classroom) {
+    return (
+      <View style={styles.centered}>
+        <Text style={styles.errorTitle}>Unable to open classroom</Text>
+        <Text style={styles.muted}>
+          {error || "Classroom details were not found."}
+        </Text>
+        <Pressable style={styles.primaryButton} onPress={loadClassroom}>
+          <Text style={styles.primaryButtonText}>Try Again</Text>
+        </Pressable>
+        <Pressable
+          style={styles.backButton}
+          onPress={() => router.replace("/dashboard")}
+        >
+          <Text style={styles.backButtonText}>Back to Dashboard</Text>
+        </Pressable>
+      </View>
+    );
+  }
+
+  const displayClasses = classrooms.length ? classrooms : [classroom];
+
+  return (
+    <View style={styles.page}>
+      {/* HEADER */}
+      <View style={styles.header}>
+        <Pressable onPress={() => router.replace("/dashboard")}>
+          <Text style={styles.brand}>Classora</Text>
+        </Pressable>
+
+        <View style={styles.headerRight}>
+          <Text style={styles.headerClassName} numberOfLines={1}>
+            {selectedSubject?.class_name || classroom.class_name}
+          </Text>
+
+          <Pressable
+            style={styles.avatar}
+            onPress={() => setProfileOpen(!profileOpen)}
+          >
+            <Text style={styles.avatarText}>
+              {(user?.name || user?.email || "U").charAt(0).toUpperCase()}
+            </Text>
+          </Pressable>
+        </View>
+      </View>
+
+      {/* PROFILE MENU */}
+      {profileOpen && (
+        <View style={styles.profileMenu}>
+          <Text style={styles.profileName}>
+            {user?.name || "Your account"}
+          </Text>
+          <Text style={styles.profileEmail}>{user?.email || ""}</Text>
+
+          <View style={styles.menuDivider} />
+
+          <Pressable
+            style={styles.menuItem}
+            onPress={() => {
+              setProfileOpen(false);
+              router.push("/profile");
+            }}
+          >
+            <Text style={styles.menuText}>Edit Profile</Text>
+          </Pressable>
+
+          <Pressable
+            style={styles.menuItem}
+            onPress={() => {
+              setProfileOpen(false);
+              router.push("/login");
+            }}
+          >
+            <Text style={styles.menuText}>Switch Account</Text>
+          </Pressable>
+
+          <Pressable style={styles.menuItem} onPress={logout}>
+            <Text style={styles.logoutText}>Log Out</Text>
+          </Pressable>
+        </View>
+      )}
+
+      <View style={styles.body}>
+        {/* SIDEBAR */}
+        {!sidebarCollapsed && (
+          <View style={styles.sidebar}>
+            <Pressable
+              style={[
+                styles.accordionHeader,
+                activePanel === "home" && styles.subjectSideItemActive,
+              ]}
+              onPress={() => {
+                setActivePanel("home");
+                setSelectedMenuId(null);
+              }}
+            >
+              <Feather name="home" size={19} color="#6D28D9" />
+              <Text style={styles.accordionTitle}>Home</Text>
+            </Pressable>
+
+            <Pressable
+              style={[
+                styles.accordionHeader,
+                activePanel === "notifications" &&
+                  styles.subjectSideItemActive,
+              ]}
+              onPress={() => {
+                setActivePanel("notifications");
+                setSelectedMenuId(null);
+                void loadNotifications();
+              }}
+            >
+              <Feather name="bell" size={19} color="#6D28D9" />
+              <Text style={styles.accordionTitle}>Notifications</Text>
+              {notificationCount > 0 && (
+                <View style={styles.sidebarCountBadge}>
+                  <Text style={styles.sidebarCountText}>{notificationCount > 99 ? "99+" : notificationCount}</Text>
+                </View>
+              )}
+            </Pressable>
+
+            <Pressable
+              style={[
+                styles.accordionHeader,
+                activePanel === "messages" && styles.subjectSideItemActive,
+              ]}
+              onPress={() => {
+                setActivePanel("messages");
+                setSelectedMenuId(null);
+                void loadConversations();
+              }}
+            >
+              <Feather name="message-circle" size={19} color="#6D28D9" />
+              <Text style={styles.accordionTitle}>Messages</Text>
+              {unreadPeopleCount > 0 && (
+                <View style={styles.sidebarCountBadge}>
+                  <Text style={styles.sidebarCountText}>{unreadPeopleCount > 99 ? "99+" : unreadPeopleCount}</Text>
+                </View>
+              )}
+            </Pressable>
+
+            <View style={styles.sidebarDivider} />
+
+            {/* PEOPLE */}
+            <Pressable
+              style={styles.accordionHeader}
+              onPress={() => {
+                setPeopleExpanded(!peopleExpanded);
+                setActivePanel("people");
+              }}
+            >
+              <Feather name="users" size={19} color="#6D28D9" />
+              <Text style={styles.accordionTitle}>People</Text>
+              <Feather
+                name={peopleExpanded ? "chevron-up" : "chevron-down"}
+                size={16}
+                color="#898397"
+              />
+            </Pressable>
+
+            {peopleExpanded && (
+              <View style={styles.accordionContent}>
+                {displayClasses.map((item) => (
+                  <Pressable
+                    key={item.id}
+                    style={[
+                      styles.subjectSideItem,
+                      selectedSubjectId === item.id &&
+                        activePanel === "people" &&
+                        styles.subjectSideItemActive,
+                    ]}
+                    onPress={() => selectSubject(item, "people")}
+                  >
+                    <Feather name="book" size={15} color="#7C3AED" />
+                    <Text style={styles.subjectSideText} numberOfLines={1}>
+                      {item.class_name}
+                    </Text>
+                  </Pressable>
+                ))}
+
+                {selectedSubject && activePanel === "people" && (
+                  <View style={styles.memberList}>
+                    <Text style={styles.subheading}>
+                      {selectedSubject.class_name} members
+                    </Text>
+
+                    {sidebarLoading ? (
+                      <ActivityIndicator color="#6D28D9" />
+                    ) : members.length === 0 ? (
+                      <Text style={styles.sidebarHint}>No members found.</Text>
+                    ) : (
+                      members.map((member) => (
+                        <View key={member.id} style={styles.personRow}>
+                          <View style={styles.smallAvatar}>
+                            <Text style={styles.smallAvatarText}>
+                              {(member.name || member.email || "U")
+                                .charAt(0)
+                                .toUpperCase()}
+                            </Text>
+                          </View>
+
+                          <View style={styles.personDetails}>
+                            <Text style={styles.personName}>
+                              {member.name || "Class member"}
+                            </Text>
+                            <Text style={styles.creatorLabel}>
+                              {Number(member.id) ===
+                              Number(selectedSubject.user_id)
+                                ? "Instructor"
+                                : Number(member.id) === Number(user?.id)
+                                  ? "You · Student"
+                                  : "Student"}
+                            </Text>
+                          </View>
+
+                          {member.id !== user?.id && (
+                            <Pressable
+                              style={styles.messageIconButton}
+                              onPress={() => openPrivateChat(member)}
+                            >
+                              <Feather
+                                name="message-circle"
+                                size={17}
+                                color="#6D28D9"
+                              />
+                            </Pressable>
+                          )}
+                        </View>
+                      ))
+                    )}
+                  </View>
+                )}
+              </View>
+            )}
+
+            <View style={styles.sidebarDivider} />
+
+            {/* STUDENTS KEEP CLASS MATERIALS; INSTRUCTORS USE GRADING */}
+            {!isInstructor ? (
+              <>
+                <Pressable
+                  style={[
+                    styles.accordionHeader,
+                    activePanel === "materials" && styles.subjectSideItemActive,
+                  ]}
+                  onPress={() => {
+                    setMaterialsExpanded(!materialsExpanded);
+                    setActivePanel("materials");
+                  }}
+                >
+                  <Feather name="book-open" size={19} color="#6D28D9" />
+                  <Text style={styles.accordionTitle}>Class Materials</Text>
+                  <Feather
+                    name={materialsExpanded ? "chevron-up" : "chevron-down"}
+                    size={16}
+                    color="#898397"
+                  />
+                </Pressable>
+
+                {materialsExpanded && (
+                  <View style={styles.accordionContent}>
+                    {sidebarLoading ? (
+                      <ActivityIndicator color="#6D28D9" />
+                    ) : (
+                      displayClasses.map((item) => (
+                        <Pressable
+                          key={item.id}
+                          style={[
+                            styles.subjectSideItem,
+                            selectedSubjectId === item.id &&
+                              activePanel === "materials" &&
+                              styles.subjectSideItemActive,
+                          ]}
+                          onPress={() => selectSubject(item, "materials")}
+                        >
+                          <Feather name="book" size={15} color="#7C3AED" />
+                          <Text style={styles.subjectSideText} numberOfLines={1}>
+                            {item.class_name}
+                          </Text>
+                        </Pressable>
+                      ))
+                    )}
+                  </View>
+                )}
+              </>
+            ) : (
+              <Pressable
+                style={[
+                  styles.accordionHeader,
+                  activePanel === "classroom" && styles.subjectSideItemActive,
+                ]}
+                onPress={() => {
+                  setGradingClassroomId(null);
+                  setGradingActivity(null);
+                  setSelectedGradingSubmission(null);
+                  setActivePanel("grading");
+                }}
+              >
+                <Feather name="check-square" size={19} color="#6D28D9" />
+                <Text style={styles.accordionTitle}>Grading</Text>
+              </Pressable>
+            )}
+
+            <View style={styles.sidebarDivider} />
+
+            {/* SETTINGS */}
+            <Pressable
+              style={styles.accordionHeader}
+              onPress={() => {
+                setSettingsExpanded(!settingsExpanded);
+                setActivePanel("settings");
+              }}
+            >
+              <Feather name="settings" size={19} color="#6D28D9" />
+              <Text style={styles.accordionTitle}>Settings</Text>
+              <Feather
+                name={settingsExpanded ? "chevron-up" : "chevron-down"}
+                size={16}
+                color="#898397"
+              />
+            </Pressable>
+
+            {settingsExpanded && (
+              <View style={styles.accordionContent}>
+                <Pressable
+                  style={styles.subjectSideItem}
+                  onPress={() => setActivePanel("settings")}
+                >
+                  <Feather name="sliders" size={15} color="#7C3AED" />
+                  <Text style={styles.subjectSideText}>Subject Settings</Text>
+                </Pressable>
+
+                <Pressable
+                  style={styles.subjectSideItem}
+                  onPress={() => {
+                    if (selectedSubject) unenrollSubject(selectedSubject);
+                  }}
+                >
+                  <Feather name="log-out" size={15} color="#DC2626" />
+                  <Text style={[styles.subjectSideText, { color: "#DC2626" }]}>
+                    Unenroll
+                  </Text>
+                </Pressable>
+              </View>
+            )}
+          </View>
+        )}
+
+        {/* MAIN WORKSPACE */}
+        <View style={styles.workspace}>
+          <View style={styles.toolbar}>
+            <Pressable
+              style={styles.sidebarToggle}
+              onPress={() => setSidebarCollapsed(!sidebarCollapsed)}
+            >
+              <Feather name="menu" size={23} color="#302342" />
+            </Pressable>
+          </View>
+
+          <ScrollView
+            style={styles.mainScroll}
+            contentContainerStyle={styles.mainContent}
+          >
+            {/* HOME - ROOMS THE USER CREATED OR JOINED */}
+            {activePanel === "home" && (
+              <View style={styles.contentPanel}>
+                <View style={styles.homeRoomsHeader}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.pageTitle}>My Rooms</Text>
+                    <Text style={styles.subjectSubtitle}>
+                      Open a classroom to view its schedule, activities, calendar, and materials.
+                    </Text>
+                  </View>
+                  <Text style={styles.roomCount}>
+                    {displayClasses.length} {displayClasses.length === 1 ? "room" : "rooms"}
+                  </Text>
+                </View>
+
+                {sidebarLoading && classrooms.length === 0 ? (
+                  <View style={styles.emptyFiles}>
+                    <ActivityIndicator size="large" color="#6D28D9" />
+                    <Text style={styles.emptyDescription}>Loading your rooms...</Text>
+                  </View>
+                ) : displayClasses.length === 0 ? (
+                  <View style={styles.emptyFiles}>
+                    <Feather name="home" size={38} color="#A78BFA" />
+                    <Text style={styles.emptyTitle}>No rooms yet</Text>
+                    <Text style={styles.emptyDescription}>
+                      Create a classroom or join one using a class code. Your rooms will appear here.
+                    </Text>
+                  </View>
+                ) : (
+                  <View style={styles.cardsGrid}>
+                    {displayClasses.map((item, index) => {
+                      return (
+                        <Pressable
+                          key={item.id}
+                          style={styles.classCard}
+                          onPress={() => openSubjectCard(item)}
+                        >
+                          <View style={[styles.cardBanner, { backgroundColor: cardColors[index % cardColors.length] }]}>
+                            <View style={styles.roomCardTopRow}>
+                              <Feather name="book-open" size={22} color="#FFFFFF" />
+                            </View>
+                            <Text style={styles.cardTitle} numberOfLines={2}>
+                              {item.class_name}
+                            </Text>
+                            <Text style={styles.cardSection} numberOfLines={1}>
+                              {item.subject || "Classroom"}{item.section ? ` · ${item.section}` : ""}
+                            </Text>
+                          </View>
+                          <View style={styles.cardBody}>
+                            <Text style={styles.roomLevelText} numberOfLines={1}>
+                              {item.level || "Level not specified"}
+                            </Text>
+                            <Text style={styles.cardOpenText}>Open classroom  →</Text>
+                          </View>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                )}
+              </View>
+            )}
+
+            {/* INSTRUCTOR GRADING PORTAL */}
+            {activePanel === "grading" && isInstructor && (
+              <View style={styles.contentPanel}>
+                <View style={styles.dashboardHeader}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.pageTitle}>Grading</Text>
+                    <Text style={styles.subjectSubtitle}>Choose a classroom, review submitted work, and give students a grade from 0–100%.</Text>
+                  </View>
+                </View>
+
+                {!gradingClassroomId ? (
+                  <View style={styles.cardsGrid}>
+                    {classrooms.filter((room) => Number(room.user_id) === Number(user?.id)).map((room, index) => (
+                      <Pressable key={`grading-room-${room.id}`} style={styles.classCard} onPress={() => { selectSubject(room, "grading"); setGradingClassroomId(room.id); setGradingActivity(null); setSelectedGradingSubmission(null); }}>
+                        <View style={[styles.cardBanner, { backgroundColor: cardColors[index % cardColors.length] }]}>
+                          <Feather name="check-square" size={22} color="#FFFFFF" />
+                          <Text style={styles.cardTitle} numberOfLines={2}>{room.class_name}</Text>
+                          <Text style={styles.cardSection}>{room.subject}{room.section ? ` · ${room.section}` : ""}</Text>
+                        </View>
+                        <View style={styles.cardBody}><Text style={styles.cardOpenText}>Open grading →</Text></View>
+                      </Pressable>
+                    ))}
+                    {classrooms.filter((room) => Number(room.user_id) === Number(user?.id)).length === 0 && (
+                      <View style={styles.emptyFiles}><Feather name="book-open" size={34} color="#7C3AED" /><Text style={styles.emptyTitle}>No classrooms to grade</Text><Text style={styles.emptyDescription}>Only classrooms you created will appear here.</Text></View>
+                    )}
+                  </View>
+                ) : !gradingActivity ? (
+                  <View style={styles.dashboardCard}>
+                    <Pressable onPress={() => setGradingClassroomId(null)} style={{ flexDirection: "row", alignItems: "center", gap: 8, marginBottom: 16 }}><Feather name="arrow-left" size={17} color="#6D28D9" /><Text style={styles.cardOpenText}>All classrooms</Text></Pressable>
+                    <Text style={styles.dashboardCardTitle}>{classrooms.find((room) => room.id === gradingClassroomId)?.class_name || "Classroom activities"}</Text>
+                    <Text style={styles.subjectSubtitle}>Select an activity to view student submissions.</Text>
+                    {activities.length === 0 ? <Text style={styles.dashboardEmptyText}>No activities have been posted in this classroom yet.</Text> : activities.map((activity) => (
+                      <Pressable key={`grading-activity-${activity.id}`} style={styles.activityCard} onPress={() => loadGradingSubmissions(gradingClassroomId, activity)}>
+                        <View style={styles.activityIcon}><Feather name="file-text" size={19} color="#6D28D9" /></View>
+                        <View style={{ flex: 1 }}><Text style={styles.activityTitle}>{activity.title}</Text><Text style={styles.activityDescription}>{activity.due_date ? `Due: ${new Date(activity.due_date).toLocaleDateString()}` : "No due date"}</Text></View>
+                        <Feather name="chevron-right" size={18} color="#898397" />
+                      </Pressable>
+                    ))}
+                  </View>
+                ) : (
+                  <View style={styles.dashboardCard}>
+                    <Pressable onPress={() => { setGradingActivity(null); setSelectedGradingSubmission(null); }} style={{ flexDirection: "row", alignItems: "center", gap: 8, marginBottom: 14 }}><Feather name="arrow-left" size={17} color="#6D28D9" /><Text style={styles.cardOpenText}>Back to activities</Text></Pressable>
+                    <Text style={styles.dashboardCardTitle}>{gradingActivity.title}</Text>
+                    <Text style={styles.subjectSubtitle}>Student submissions · {gradingSubmissions.length} turned in</Text>
+                    {gradingLoading ? <ActivityIndicator color="#6D28D9" style={{ padding: 24 }} /> : gradingSubmissions.length === 0 ? <View style={styles.dashboardEmpty}><Feather name="inbox" size={28} color="#A78BFA" /><Text style={styles.dashboardEmptyTitle}>No submissions yet</Text><Text style={styles.dashboardEmptyText}>Student work will appear here after they turn it in.</Text></View> : (
+                      <View style={{ flexDirection: Platform.OS === "web" ? "row" : "column", gap: 18, alignItems: "flex-start" }}>
+                        <View style={{ flex: 1, minWidth: 220, width: Platform.OS === "web" ? undefined : "100%" }}>
+                          {gradingSubmissions.map((submission) => (
+                            <Pressable key={submission.id} onPress={() => { setSelectedGradingSubmission(submission); setGradeValue(submission.grade == null ? "" : String(submission.grade)); setGradeFeedback(submission.feedback || ""); }} style={[styles.activityCard, selectedGradingSubmission?.id === submission.id && { borderColor: "#8B5CF6", backgroundColor: "#F7F3FF" }]}>
+                              <View style={styles.activityIcon}><Feather name="user" size={18} color="#6D28D9" /></View>
+                              <View style={{ flex: 1 }}><Text style={styles.activityTitle}>{submission.student?.name || `Student #${submission.user_id}`}</Text><Text style={styles.activityDescription}>{submission.original_name}</Text><Text style={styles.activityFileHint}>{submission.submitted_at ? new Date(submission.submitted_at).toLocaleString() : "Submission date unavailable"}</Text></View>
+                              <Text style={{ color: submission.grade != null ? "#15803D" : "#B45309", fontSize: 11, fontWeight: "700" }}>{submission.grade != null ? `${submission.grade}%` : "Pending"}</Text>
+                            </Pressable>
+                          ))}
+                        </View>
+                        {selectedGradingSubmission && (
+                          <View style={{ flex: 1, minWidth: 240, width: Platform.OS === "web" ? undefined : "100%", borderWidth: 1, borderColor: "#EEEAF5", borderRadius: 12, padding: 16, gap: 10 }}>
+                            <Text style={styles.dashboardCardTitle}>Review submission</Text>
+                            <Text style={styles.activityTitle}>{selectedGradingSubmission.student?.name || `Student #${selectedGradingSubmission.user_id}`}</Text>
+                            <Pressable style={styles.activityFilePicker} onPress={() => openGradingSubmissionFile(selectedGradingSubmission)}><Feather name="download" size={16} color="#6D28D9" /><Text style={styles.activityFilePickerText}>Open {selectedGradingSubmission.original_name}</Text></Pressable>
+                            <Text style={styles.formLabel}>Grade (%)</Text>
+                            <TextInput value={gradeValue} onChangeText={setGradeValue} keyboardType="numeric" placeholder="Enter 0 to 100" style={styles.formInput} />
+                            <Text style={styles.formLabel}>Feedback (optional)</Text>
+                            <TextInput value={gradeFeedback} onChangeText={setGradeFeedback} multiline placeholder="Write feedback for the student..." style={[styles.formInput, { minHeight: 100, textAlignVertical: "top" }]} />
+                            <Pressable style={[styles.postSubmitButton, gradeSaving && { opacity: 0.6 }]} disabled={gradeSaving} onPress={saveStudentGrade}><Text style={styles.postSubmitText}>{gradeSaving ? "Saving..." : selectedGradingSubmission.grade != null ? "Update grade" : "Save grade"}</Text></Pressable>
+                          </View>
+                        )}
+                      </View>
+                    )}
+                  </View>
+                )}
+              </View>
+            )}
+
+            {/* CLASSROOM DASHBOARD - OPENED BY SELECTING A ROOM CARD */}
+            {activePanel === "classroom" && selectedSubject && (
+              <>
+                <View style={styles.dashboardHeader}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.pageTitle}>
+                      {selectedSubject.class_name}
+                    </Text>
+                    <Text style={styles.subjectSubtitle}>
+                      {selectedSubject.subject} · {selectedSubject.section} ·{" "}
+                      {selectedSubject.level}
+                    </Text>
+                  </View>
+                </View>
+
+                <View style={[styles.dashboardGrid, isInstructor && styles.instructorDashboardGrid, !isInstructor && styles.studentDashboardGrid]}>
+                  {/* LEFT COLUMN */}
+                  <View style={[styles.dashboardSideColumn, isInstructor && styles.instructorDashboardSideColumn, !isInstructor && styles.studentDashboardSideColumn]}>
+                      {/* ANNOUNCEMENTS */}
+                      <View style={[styles.dashboardCard, styles.announcementCompactCard, styles.dashboardTopPairCard, { height: isInstructor ? 320 : 190 }, !isInstructor && styles.studentDashboardAnnouncementCard]}>
+                        <View style={styles.dashboardSectionHeader}>
+                          <View style={styles.dashboardCardHeader}>
+                            <Feather name="bell" size={18} color="#6D28D9" />
+                            <Text style={styles.dashboardCardTitle}>Announcements</Text>
+                          </View>
+                          {isInstructor && (
+                            <Pressable style={styles.postActionButton} onPress={() => setAnnouncementModalVisible(true)}>
+                              <Feather name="plus" size={14} color="#FFFFFF" />
+                              <Text style={styles.postActionText}>Post</Text>
+                            </Pressable>
+                          )}
+                        </View>
+                        {contentLoading ? (
+                          <ActivityIndicator color="#6D28D9" style={{ padding: 18 }} />
+                        ) : announcements.length === 0 ? (
+                          <View style={styles.dashboardEmpty}>
+                            <Feather name="bell" size={25} color="#A78BFA" />
+                            <Text style={styles.dashboardEmptyTitle}>No announcements yet</Text>
+                            <Text style={styles.dashboardEmptyText}>
+                              {isInstructor ? "Post an announcement to keep your students informed." : "Your instructor has not posted an announcement yet."}
+                            </Text>
+                          </View>
+                        ) : (
+                          <>
+                            <View style={styles.announcementPreviewList}>
+                              {announcements.slice(0, isInstructor ? 2 : 1).map((item) => (
+                                <Pressable
+                                  key={item.id}
+                                  style={styles.postedAnnouncement}
+                                  onPress={() => setSelectedAnnouncement(item)}
+                                  accessibilityRole="button"
+                                  accessibilityLabel={`View announcement: ${item.title}`}
+                                >
+                                  <Text style={styles.announcementTitle} numberOfLines={1}>{item.title}</Text>
+                                  <Text style={styles.announcementBody} numberOfLines={2}>{item.body}</Text>
+                                  <Text style={styles.announcementMeta} numberOfLines={1}>{item.user?.name || "Instructor"}{item.created_at ? ` · ${new Date(item.created_at).toLocaleString()}` : ""}</Text>
+                                </Pressable>
+                              ))}
+                            </View>
+                            {announcements.length > (isInstructor ? 2 : 1) && (
+                              <Pressable style={styles.viewAllAnnouncementsButton} onPress={() => setShowAllAnnouncements(true)}>
+                                <Text style={styles.viewAllAnnouncementsText}>View all announcements ({announcements.length})</Text>
+                                <Feather name="chevron-right" size={15} color="#6D28D9" />
+                              </Pressable>
+                            )}
+                          </>
+                        )}
+                      </View>
+
+
+                    {/* CALENDAR */}
+                    <View style={[styles.dashboardCard, styles.calendarFeatureCard, isInstructor && styles.instructorCalendarCard, !isInstructor && styles.studentDashboardCalendarCard]}>
+                      <View style={styles.dashboardCardHeader}>
+                        <Feather
+                          name="calendar"
+                          size={18}
+                          color="#6D28D9"
+                        />
+                        <Text style={styles.dashboardCardTitle}>
+                          Calendar
+                        </Text>
+                      </View>
+
+                      <View style={styles.calendarHeader}>
+                        <Text style={styles.calendarMonth}>{monthName}</Text>
+                        <View style={styles.calendarControls}>
+                          <Pressable
+                            style={styles.calendarArrow}
+                            onPress={() => changeMonth(-1)}
+                          >
+                            <Feather
+                              name="chevron-left"
+                              size={16}
+                              color="#625A70"
+                            />
+                          </Pressable>
+                          <Pressable
+                            style={styles.calendarArrow}
+                            onPress={() => changeMonth(1)}
+                          >
+                            <Feather
+                              name="chevron-right"
+                              size={16}
+                              color="#625A70"
+                            />
+                          </Pressable>
+                        </View>
+                      </View>
+
+                      <View style={styles.calendarGrid}>
+                        {["S", "M", "T", "W", "T", "F", "S"].map(
+                          (day, index) => (
+                            <Text key={index} style={styles.calendarWeekday}>
+                              {day}
+                            </Text>
+                          )
+                        )}
+
+                        {calendarCells.map((day, index) => {
+                          const dayActivities = day === null ? [] : activitiesForCalendarDay(day);
+                          const isSelected = day !== null && dateKey(selectedCalendarDate) === dateKey(new Date(calendarYear, calendarMonth, day));
+                          return (
+                            <View key={index} style={styles.calendarCell}>
+                              {day !== null && (
+                                <Pressable onPress={() => setSelectedCalendarDate(new Date(calendarYear, calendarMonth, day))} style={[styles.calendarDay, isToday(day) && styles.calendarToday, isSelected && styles.calendarSelected]}>
+                                  <Text style={[styles.calendarDayText, isToday(day) && styles.calendarTodayText, isSelected && styles.calendarSelectedText]}>{day}</Text>
+                                  {dayActivities.length > 0 && <View style={styles.calendarDueDot} />}
+                                </Pressable>
+                              )}
+                            </View>
+                          );
+                        })}
+                      </View>
+
+                      <View style={styles.calendarSelectedList}>
+                        <Text style={styles.calendarSelectedHeading}>{selectedCalendarDate.toLocaleDateString("en-US", { month: "long", day: "numeric" })}</Text>
+                        {selectedDayActivities.length ? selectedDayActivities.map((activity) => (
+                          <Text key={`cal-${activity.id}`} style={styles.calendarDueText}>• Due: {activity.title}</Text>
+                        )) : <Text style={styles.calendarHint}>No activities due on this date.</Text>}
+                      </View>
+                      <View style={styles.calendarLegend}><View style={styles.calendarLegendDot} /><Text style={styles.calendarLegendText}>Due date</Text></View>
+                    </View>
+                  </View>
+
+                  {/* ANNOUNCEMENTS + POSTED ACTIVITIES: MATCHED CARD SIZES */}
+                  <View style={[styles.dashboardMainColumn, isInstructor && styles.instructorDashboardMainColumn, !isInstructor && styles.studentDashboardMainColumn]}>
+                    {/* SUBMISSION PROGRESS IS AN INSTRUCTOR-ONLY VIEW */}
+                    {isInstructor && <View style={[styles.dashboardCard, styles.dashboardTopPairCard]}>
+                      <View style={styles.dashboardSectionHeader}>
+                        <View style={styles.dashboardCardHeader}>
+                          <Feather name="bar-chart-2" size={19} color="#6D28D9" />
+                          <Text style={styles.dashboardCardTitle}>Student Submission Progress</Text>
+                        </View>
+                        <Text style={styles.sectionCount}>{totalStudents} students</Text>
+                      </View>
+                      <Text style={styles.dashboardEmptyText}>
+                        Check how many students have submitted each classroom activity.
+                      </Text>
+                      {postedActivities.length === 0 ? (
+                        <View style={styles.submissionNotice}>
+                          <Text style={styles.submissionNoticeText}>Post an activity to start tracking student submissions.</Text>
+                        </View>
+                      ) : postedActivities.map((activity) => {
+                        const hasSubmissionData = activity.submitted_count !== undefined && activity.submitted_count !== null;
+                        const submittedCount = hasSubmissionData
+                          ? Math.min(Math.max(Number(activity.submitted_count), 0), totalStudents)
+                          : 0;
+                        const percentage = totalStudents > 0 && hasSubmissionData
+                          ? Math.round((submittedCount / totalStudents) * 100)
+                          : 0;
+                        return (
+                          <View key={`progress-${activity.id}`} style={styles.submissionItem}>
+                            <View style={styles.submissionTopRow}>
+                              <Text style={styles.activityTitle} numberOfLines={2}>{activity.title}</Text>
+                              {hasSubmissionData ? (
+                                <Text style={styles.submissionPercent}>{percentage}%</Text>
+                              ) : (
+                                <Text style={styles.submissionPending}>No data</Text>
+                              )}
+                            </View>
+                            {hasSubmissionData && totalStudents > 0 ? (
+                              <>
+                                <View style={styles.progressTrack}>
+                                  <View style={[styles.progressFill, { width: `${percentage}%` }]} />
+                                </View>
+                                <Text style={styles.submissionMeta}>
+                                  {submittedCount} of {totalStudents} students submitted · {totalStudents - submittedCount} not yet submitted
+                                </Text>
+                              </>
+                            ) : (
+                              <Text style={styles.submissionMeta}>
+                                {totalStudents === 0
+                                  ? "No students are enrolled in this classroom yet."
+                                  : "Submission progress is updated from student turn-ins."}
+                              </Text>
+                            )}
+                          </View>
+                        );
+                      })}
+                    </View>}
+
+                    <View style={[styles.postsRow, isInstructor && styles.instructorPostsRow]}>
+                      {/* POSTED ACTIVITIES */}
+                      <View style={[styles.dashboardCard, styles.activitiesFeatureCard, isInstructor && styles.instructorActivitiesFeatureCard, !isInstructor && styles.studentDashboardActivitiesCard]}>
+                        <View style={styles.dashboardSectionHeader}>
+                          <View style={styles.dashboardCardHeader}>
+                            <Feather name="clipboard" size={19} color="#6D28D9" />
+                            <Text style={styles.dashboardCardTitle}>Posted Activities</Text>
+                          </View>
+                          {isInstructor && (
+                            <Pressable style={styles.postActionButton} onPress={() => setActivityModalVisible(true)}>
+                              <Feather name="plus" size={14} color="#FFFFFF" />
+                              <Text style={styles.postActionText}>Create</Text>
+                            </Pressable>
+                          )}
+                        </View>
+                        <Text style={styles.sectionCount}>{postedActivities.length} activities</Text>
+                        {postedActivities.length === 0 ? (
+                          <View style={styles.dashboardEmpty}>
+                            <View style={styles.dashboardEmptyIcon}>
+                              <Feather name="clipboard" size={27} color="#A78BFA" />
+                            </View>
+                            <Text style={styles.dashboardEmptyTitle}>No activities posted yet</Text>
+                            <Text style={styles.dashboardEmptyText}>
+                              Assignments, quizzes, and other classroom activities posted by the instructor will appear here.
+                            </Text>
+                          </View>
+                        ) : postedActivities.map((activity) => (
+                          <Pressable
+                            key={activity.id}
+                            style={styles.activityCard}
+                            onPress={() => openActivity(activity)}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Open activity ${activity.title}`}
+                          >
+                            <View style={styles.activityIcon}>
+                              <Feather name="file-text" size={19} color="#6D28D9" />
+                            </View>
+                            <View style={{ flex: 1 }}>
+                              <Text style={styles.activityTitle}>{activity.title}</Text>
+                              <Text style={styles.activityDescription}>
+                                {activity.description || "Class activity"}
+                                {activity.due_date ? `\nDue: ${new Date(activity.due_date).toLocaleDateString()}` : ""}
+                              </Text>
+                              {activity.attachment_original_name ? (
+                                <View style={styles.activityAttachmentButton}>
+                                  <Feather name="paperclip" size={13} color="#6D28D9" />
+                                  <Text style={styles.activityAttachmentText} numberOfLines={1}>
+                                    {activity.attachment_original_name} · Tap to view details
+                                  </Text>
+                                </View>
+                              ) : null}
+                            </View>
+                          </Pressable>
+                        ))}
+                      </View>
+                    </View>
+
+
+                  </View>
+
+                  {/* RIGHT COLUMN: GRADED / COMPLETED ACTIVITIES ONLY */}
+                  {!isInstructor && <View style={[styles.dashboardRightColumn, styles.studentDashboardRightColumn]}>
+                    <View style={[styles.dashboardCard, styles.studentDashboardCompletedCard]}>
+                      <View style={styles.dashboardSectionHeader}>
+                        <View style={styles.dashboardCardHeader}>
+                          <Feather name="check-circle" size={19} color="#16A34A" />
+                          <Text style={styles.dashboardCardTitle}>Completed Activities</Text>
+                        </View>
+                        <Text style={styles.sectionCount}>{completedActivities.length} graded</Text>
+                      </View>
+                      {completedActivities.length === 0 ? (
+                        <View style={styles.dashboardEmpty}>
+                          <View style={styles.completedEmptyIcon}>
+                            <Feather name="check-circle" size={26} color="#16A34A" />
+                          </View>
+                          <Text style={styles.dashboardEmptyTitle}>No graded activities yet</Text>
+                          <Text style={styles.dashboardEmptyText}>Activities you submit will appear here after your instructor checks your work and gives you a grade.</Text>
+                        </View>
+                      ) : completedActivities.map((activity) => (
+                        <View key={`completed-${activity.id}`} style={styles.activityCard}>
+                          <View style={styles.completedIcon}>
+                            <Feather name="check" size={19} color="#16A34A" />
+                          </View>
+                          <View style={{ flex: 1 }}>
+                            <Text style={styles.activityTitle}>{activity.title}</Text>
+                            <Text style={styles.activityDescription}>
+                              Grade: {activity.my_submission?.grade ?? "Graded"}
+                            </Text>
+                            {!!activity.my_submission?.feedback && (
+                              <Text style={styles.activityDescription}>Feedback: {activity.my_submission.feedback}</Text>
+                            )}
+                          </View>
+                        </View>
+                      ))}
+                    </View>
+                  </View>}
+                </View>
+              </>
+            )}
+
+            {/* NOTIFICATIONS */}
+            {activePanel === "notifications" && (
+              <View style={styles.contentPanel}>
+                <View style={styles.inboxHeadingRow}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.pageTitle}>Notifications</Text>
+                    <Text style={styles.subjectSubtitle}>
+                      Updates from all your classrooms.
+                    </Text>
+                  </View>
+                  {notificationCount > 0 && (
+                    <Pressable style={styles.markReadButton} onPress={markAllNotificationsRead}>
+                      <Text style={styles.markReadText}>Mark all as read</Text>
+                    </Pressable>
+                  )}
+                </View>
+
+                {notificationsLoading && notifications.length === 0 ? (
+                  <View style={styles.emptyFiles}>
+                    <ActivityIndicator size="large" color="#6D28D9" />
+                    <Text style={styles.emptyTitle}>Loading notifications...</Text>
+                  </View>
+                ) : notificationError && notifications.length === 0 ? (
+                  <View style={styles.emptyFiles}>
+                    <Feather name="alert-circle" size={34} color="#DC2626" />
+                    <Text style={styles.emptyTitle}>Notifications couldn't be loaded</Text>
+                    <Text style={styles.emptyDescription}>{notificationError}</Text>
+                    <Pressable style={styles.markReadButton} onPress={() => void loadNotifications()}>
+                      <Text style={styles.markReadText}>Try again</Text>
+                    </Pressable>
+                  </View>
+                ) : notifications.length === 0 ? (
+                  <View style={styles.emptyFiles}>
+                    <Feather name="bell" size={34} color="#7C3AED" />
+                    <Text style={styles.emptyTitle}>You're all caught up!</Text>
+                    <Text style={styles.emptyDescription}>New announcements, activities, files, and grades will appear here.</Text>
+                    <Pressable style={styles.markReadButton} onPress={() => void loadNotifications()}>
+                      <Text style={styles.markReadText}>Refresh</Text>
+                    </Pressable>
+                  </View>
+                ) : (
+                  <>
+                  {!!notificationError && (
+                    <Text style={styles.notificationLoadWarning}>{notificationError}</Text>
+                  )}
+                  {notifications.map((item) => (
+                    <Pressable
+                      key={item.id}
+                      style={[
+                        styles.notificationRow,
+                        !item.read_at && styles.notificationRowUnread,
+                      ]}
+                      onPress={() => void openNotificationDetails(item)}
+                    >
+                      <View style={styles.notificationIcon}>
+                        <Feather
+                          name={
+                            item.data?.event_type === "grade" ? "award" :
+                            item.data?.event_type === "announcement" ? "bell" :
+                            (item.data?.event_type === "material" || item.data?.event_type === "file") ? "file" : "clipboard"
+                          }
+                          size={18}
+                          color="#6D28D9"
+                        />
+                      </View>
+                      <View style={styles.notificationTextWrap}>
+                        <View style={styles.notificationTitleRow}>
+                          <Text style={styles.notificationTitle}>{item.data?.title || "Classroom update"}</Text>
+                          {!item.read_at && <View style={styles.unreadDot} />}
+                        </View>
+                        <Text style={styles.notificationMessage}>{item.data?.message || "There is a new classroom update."}</Text>
+                        <Text style={styles.notificationDate}>
+                          {item.created_at ? new Date(item.created_at).toLocaleString() : item.data?.created_at ? new Date(item.data.created_at).toLocaleString() : ""}
+                        </Text>
+                      </View>
+                    </Pressable>
+                  ))}
+                  </>
+                )}
+              </View>
+            )}
+
+            {/* PRIVATE MESSAGE INBOX */}
+            {activePanel === "messages" && (
+              <View style={styles.contentPanel}>
+                <View style={styles.inboxHeadingRow}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.pageTitle}>Messages</Text>
+                    <Text style={styles.subjectSubtitle}>
+                      Private conversations with your classroom members.
+                    </Text>
+                  </View>
+                  <Pressable style={styles.refreshInboxButton} onPress={() => void loadConversations()}>
+                    <Feather name="refresh-cw" size={15} color="#6D28D9" />
+                    <Text style={styles.markReadText}>Refresh</Text>
+                  </Pressable>
+                </View>
+
+                {conversations.length === 0 ? (
+                  <View style={styles.emptyFiles}>
+                    <Feather name="message-circle" size={34} color="#7C3AED" />
+                    <Text style={styles.emptyTitle}>No conversations yet</Text>
+                    <Text style={styles.emptyDescription}>Open People and select a classmate or instructor to start a private conversation.</Text>
+                  </View>
+                ) : (
+                  conversations.map((conversation) => (
+                    <Pressable
+                      key={conversation.user.id}
+                      style={styles.conversationRow}
+                      onPress={() => conversation.user && void openConversation(conversation.user)}
+                    >
+                      <View style={styles.smallAvatar}>
+                        <Text style={styles.smallAvatarText}>
+                          {(conversation.user.name || conversation.user.email || "U").charAt(0).toUpperCase()}
+                        </Text>
+                      </View>
+                      <View style={styles.conversationDetails}>
+                        <Text style={styles.conversationName}>{conversation.user.name || conversation.user.email || "Class member"}</Text>
+                        <Text style={styles.conversationPreview} numberOfLines={1}>
+                          {conversation.latest_message?.body || "Start a conversation"}
+                        </Text>
+                      </View>
+                      <View style={styles.conversationMeta}>
+                        {!!conversation.unread_count && (
+                          <View style={styles.conversationUnreadBadge}>
+                            <Text style={styles.conversationUnreadText}>{conversation.unread_count}</Text>
+                          </View>
+                        )}
+                        <Text style={styles.conversationTime}>
+                          {conversation.latest_message?.created_at ? new Date(conversation.latest_message.created_at).toLocaleDateString() : ""}
+                        </Text>
+                      </View>
+                    </Pressable>
+                  ))
+                )}
+              </View>
+            )}
+
+            {/* CLASS MATERIALS */}
+            {activePanel === "materials" && selectedSubject && (
+              <>
+                <View style={styles.subjectHeader}>
+                  <View style={styles.classroomTitleRow}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.pageTitle}>
+                        {selectedSubject.class_name}
+                      </Text>
+                      <Text style={styles.subjectSubtitle}>
+                        {selectedSubject.subject} · {selectedSubject.section} ·{" "}
+                        {selectedSubject.level}
+                      </Text>
+                    </View>
+                  </View>
+                </View>
+
+                <View style={styles.filesPanel}>
+                  <View style={styles.filesHeadingRow}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.filesTitle}>Class Materials</Text>
+                      <Text style={styles.filesSubtitle}>
+                        Documents shared in {selectedSubject.class_name}
+                      </Text>
+                    </View>
+
+                    {isInstructor && (
+                      <Pressable
+                        style={[
+                          styles.uploadButton,
+                          uploading && styles.disabledButton,
+                        ]}
+                        onPress={uploadMaterial}
+                        disabled={uploading}
+                      >
+                        {uploading ? (
+                          <ActivityIndicator color="#FFFFFF" size="small" />
+                        ) : (
+                          <View style={styles.uploadButtonContent}>
+                            <Feather name="upload" size={15} color="#FFFFFF" />
+                            <Text style={styles.uploadButtonText}>
+                              Upload file
+                            </Text>
+                          </View>
+                        )}
+                      </Pressable>
+                    )}
+                  </View>
+
+                  <View style={styles.materialsDivider} />
+
+                  <View style={styles.materialSummary}>
+                    <View style={styles.summaryIcon}>
+                      <Feather name="folder" size={19} color="#6D28D9" />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.summaryTitle}>
+                        {materials.length}{" "}
+                        {materials.length === 1 ? "document" : "documents"}
+                      </Text>
+                      <Text style={styles.summarySubtitle}>
+                        {isInstructor
+                          ? "Your uploaded classroom study materials"
+                          : "Study documents uploaded by your instructor"}
+                      </Text>
+                    </View>
+                  </View>
+
+                  {materialsLoading ? (
+                    <View style={styles.emptyFiles}>
+                      <ActivityIndicator color="#6D28D9" size="large" />
+                      <Text style={styles.muted}>
+                        Loading classroom documents...
+                      </Text>
+                    </View>
+                  ) : materials.length === 0 ? (
+                    <View style={styles.emptyFiles}>
+                      <Feather name="file-text" size={40} color="#A78BFA" />
+                      <Text style={styles.emptyTitle}>
+                        No documents uploaded yet
+                      </Text>
+                      <Text style={styles.emptyDescription}>
+                        {isInstructor
+                          ? "Upload your first PDF, Word document, PowerPoint, or text file. Students in this classroom will be able to study from it."
+                          : "Your instructor has not uploaded any study materials to this classroom yet. Documents will appear here when they are shared."}
+                      </Text>
+
+                      {isInstructor && (
+                        <Pressable
+                          style={styles.emptyUploadButton}
+                          onPress={uploadMaterial}
+                          disabled={uploading}
+                        >
+                          <Feather name="upload" size={15} color="#FFFFFF" />
+                          <Text style={styles.emptyUploadText}>
+                            Upload first document
+                          </Text>
+                        </Pressable>
+                      )}
+                    </View>
+                  ) : (
+                    <View style={styles.materialList}>
+                      {materials.map((material, index) => (
+                        <View key={material.id} style={styles.materialCard}>
+                          <View style={styles.materialTopRow}>
+                            <View style={styles.materialFileIcon}>
+                              <Feather
+                                name="file-text"
+                                size={23}
+                                color="#6D28D9"
+                              />
+                            </View>
+
+                            <View style={styles.materialInfo}>
+                              <Text
+                                style={styles.materialName}
+                                numberOfLines={2}
+                              >
+                                {material.original_name}
+                              </Text>
+                              <Text style={styles.materialDate}>
+                                {material.created_at
+                                  ? new Date(
+                                      material.created_at
+                                    ).toLocaleDateString()
+                                  : "Class material"}
+                                {material.file_size
+                                  ? ` · ${(material.file_size / 1024).toFixed(0)} KB`
+                                  : ""}
+                              </Text>
+                            </View>
+
+                            <View style={styles.documentNumber}>
+                              <Text style={styles.documentNumberText}>
+                                {index + 1}
+                              </Text>
+                            </View>
+                          </View>
+
+                          <View style={styles.materialDivider} />
+
+                          <View style={styles.studyToolsHeader}>
+                            <Feather
+                              name="book-open"
+                              size={14}
+                              color="#6D28D9"
+                            />
+                            <Text style={styles.materialToolsLabel}>
+                              Study this document
+                            </Text>
+                          </View>
+
+                          <View style={styles.materialActions}>
+                            <Pressable
+                              style={styles.questionButton}
+                              onPress={() =>
+                                openMaterialAI(material, "questions")
+                              }
+                            >
+                              <Feather
+                                name="help-circle"
+                                size={15}
+                                color="#6D28D9"
+                              />
+                              <Text style={styles.questionButtonText}>
+                                Generate Q&A
+                              </Text>
+                            </Pressable>
+
+                            <Pressable
+                              style={styles.quizButton}
+                              onPress={() =>
+                                openMaterialAI(material, "quiz")
+                              }
+                            >
+                              <Feather
+                                name="check-square"
+                                size={15}
+                                color="#FFFFFF"
+                              />
+                              <Text style={styles.quizButtonText}>
+                                Practice Quiz
+                              </Text>
+                            </Pressable>
+                          </View>
+                        </View>
+                      ))}
+                    </View>
+                  )}
+                </View>
+              </>
+            )}
+
+            {/* PEOPLE */}
+            {activePanel === "people" && selectedSubject && (
+              <View style={styles.contentPanel}>
+                <Text style={styles.pageTitle}>People</Text>
+                <Text style={styles.subjectSubtitle}>
+                  Members of {selectedSubject.class_name}
+                </Text>
+
+                <View style={styles.peopleRoleInfo}>
+                  <Feather name="info" size={17} color="#6D28D9" />
+                  <Text style={styles.peopleRoleText}>
+                    The classroom creator is the Instructor. Members who join
+                    using the class code are Students.
+                  </Text>
+                </View>
+
+                {members.length === 0 ? (
+                  <Text style={styles.sidebarHint}>No members found.</Text>
+                ) : (
+                  members.map((member) => (
+                    <View key={member.id} style={styles.largePersonRow}>
+                      <View style={styles.smallAvatar}>
+                        <Text style={styles.smallAvatarText}>
+                          {(member.name || member.email || "U")
+                            .charAt(0)
+                            .toUpperCase()}
+                        </Text>
+                      </View>
+
+                      <View style={styles.personDetails}>
+                        <Text style={styles.personName}>
+                          {member.name || "Class member"}
+                        </Text>
+                        <Text style={styles.creatorLabel}>
+                          {Number(member.id) ===
+                          Number(selectedSubject.user_id)
+                            ? "Instructor"
+                            : Number(member.id) === Number(user?.id)
+                              ? "You · Student"
+                              : "Student"}
+                        </Text>
+                      </View>
+
+                      {member.id !== user?.id && (
+                        <Pressable
+                          style={styles.messageIconButton}
+                          onPress={() => openPrivateChat(member)}
+                        >
+                          <Feather
+                            name="message-circle"
+                            size={17}
+                            color="#6D28D9"
+                          />
+                        </Pressable>
+                      )}
+                    </View>
+                  ))
+                )}
+              </View>
+            )}
+
+            {/* SETTINGS */}
+            {activePanel === "settings" && selectedSubject && (
+              <View style={styles.contentPanel}>
+                <Text style={styles.pageTitle}>Settings</Text>
+                <Text style={styles.subjectSubtitle}>
+                  Manage {selectedSubject.class_name}
+                </Text>
+
+                <View style={styles.settingRow}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.settingTitle}>
+                      Subject Information
+                    </Text>
+                    <Text style={styles.filesSubtitle}>
+                      {selectedSubject.subject} · {selectedSubject.section}
+                    </Text>
+                  </View>
+                </View>
+
+                <View style={styles.settingRow}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.settingTitle}>Class Code</Text>
+                    <Text style={styles.filesSubtitle}>
+                      {selectedSubject.class_code}
+                    </Text>
+                  </View>
+                  <Pressable onPress={() => copyClassCode(selectedSubject)}>
+                    <Text style={styles.settingAction}>Copy</Text>
+                  </Pressable>
+                </View>
+
+                <Pressable
+                  style={styles.unenrollButton}
+                  onPress={() => unenrollSubject(selectedSubject)}
+                >
+                  <Text style={styles.unenrollText}>
+                    Unenroll from this subject
+                  </Text>
+                </Pressable>
+              </View>
+            )}
+          </ScrollView>
+        </View>
+      </View>
+
+      {/* CREATE / JOIN MENU */}
+      {plusMenuOpen && (
+        <View style={styles.quickActionMenu}>
+          <Pressable
+            style={styles.quickActionItem}
+            onPress={() => {
+              setPlusMenuOpen(false);
+              router.push("/create-room");
+            }}
+          >
+            <Text style={styles.quickActionText}>＋ Create a class</Text>
+          </Pressable>
+
+          <View style={styles.menuDivider} />
+
+          <Pressable
+            style={styles.quickActionItem}
+            onPress={() => {
+              setPlusMenuOpen(false);
+              router.push("/join-room");
+            }}
+          >
+            <Text style={styles.quickActionText}>↗ Join a class</Text>
+          </Pressable>
+        </View>
+      )}
+
+      <Pressable
+        style={styles.floatingAddButton}
+        onPress={() => setPlusMenuOpen(!plusMenuOpen)}
+      >
+        <Text style={styles.floatingAddButtonText}>
+          {plusMenuOpen ? "×" : "＋"}
+        </Text>
+      </Pressable>
+
+      {/* PRIVATE MESSAGE MODAL */}
+      <Modal
+        visible={!!chatRecipient}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setChatRecipient(null)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.chatModal}>
+            <View style={styles.modalHeader}>
+              <View>
+                <Text style={styles.modalTitle}>Private message</Text>
+                <Text style={styles.modalSubtitle}>
+                  {chatRecipient?.name || chatRecipient?.email}
+                </Text>
+              </View>
+
+              <Pressable onPress={() => setChatRecipient(null)}>
+                <Text style={styles.closeButton}>×</Text>
+              </Pressable>
+            </View>
+
+            <ScrollView
+              style={styles.chatMessages}
+              contentContainerStyle={styles.chatMessagesContent}
+            >
+              {messagesLoading ? (
+                <ActivityIndicator color="#6D28D9" style={{ marginTop: 24 }} />
+              ) : activeChatMessages.length === 0 ? (
+                <Text style={styles.chatEmpty}>
+                  Start a private conversation.
+                </Text>
+              ) : (
+                activeChatMessages.map((message) => (
+                  <View
+                    key={message.id}
+                    style={[
+                      styles.chatBubble,
+                      message.senderId === user?.id && styles.myChatBubble,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.chatBubbleText,
+                        message.senderId === user?.id &&
+                          styles.myChatBubbleText,
+                      ]}
+                    >
+                      {message.text}
+                    </Text>
+                    <Text
+                      style={[
+                        styles.chatTime,
+                        message.senderId === user?.id && styles.myChatTime,
+                      ]}
+                    >
+                      {message.createdAt}
+                    </Text>
+                  </View>
+                ))
+              )}
+            </ScrollView>
+
+            <View style={styles.chatComposer}>
+              <TextInput
+                value={messageDraft}
+                onChangeText={setMessageDraft}
+                placeholder="Write a message..."
+                placeholderTextColor="#9A93A6"
+                multiline
+                style={styles.chatInput}
+              />
+
+              <Pressable
+                style={styles.sendMessageButton}
+                onPress={sendPrivateMessage}
+                disabled={!messageDraft.trim() || sendingMessage}
+              >
+                <Text style={styles.sendMessageText}>{sendingMessage ? "Sending..." : "Send"}</Text>
+              </Pressable>
+            </View>
+
+          </View>
+        </View>
+      </Modal>
+
+      {/* ALL ANNOUNCEMENTS MODAL */}
+      <Modal visible={showAllAnnouncements} transparent animationType="fade" onRequestClose={() => setShowAllAnnouncements(false)}>
+        <View style={styles.modalBackdrop}>
+          <View style={styles.allAnnouncementsModal}>
+            <View style={styles.modalHeader}>
+              <View>
+                <Text style={styles.modalTitle}>All announcements</Text>
+                <Text style={styles.modalSubtitle}>{selectedSubject?.class_name} · {announcements.length} posted</Text>
+              </View>
+              <Pressable onPress={() => setShowAllAnnouncements(false)} accessibilityRole="button" accessibilityLabel="Close announcements">
+                <Text style={styles.closeButton}>×</Text>
+              </Pressable>
+            </View>
+            <ScrollView style={styles.allAnnouncementsScroll} contentContainerStyle={styles.allAnnouncementsContent} showsVerticalScrollIndicator>
+              {announcements.map((item) => (
+                <Pressable
+                  key={item.id}
+                  style={styles.postedAnnouncement}
+                  onPress={() => setSelectedAnnouncement(item)}
+                  accessibilityRole="button"
+                  accessibilityLabel={`View announcement: ${item.title}`}
+                >
+                  <Text style={styles.announcementTitle}>{item.title}</Text>
+                  <Text style={styles.announcementBody}>{item.body}</Text>
+                  <Text style={styles.announcementMeta}>{item.user?.name || "Instructor"}{item.created_at ? ` · ${new Date(item.created_at).toLocaleString()}` : ""}</Text>
+                  <Text style={styles.viewAnnouncementHint}>Tap to view announcement</Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+            <View style={styles.allAnnouncementsFooter}>
+              <Pressable style={styles.postCancelButton} onPress={() => setShowAllAnnouncements(false)}>
+                <Text style={styles.postCancelText}>Close</Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* ANNOUNCEMENT DETAIL MODAL - available to both instructors and students */}
+      <Modal
+        visible={!!selectedAnnouncement}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setSelectedAnnouncement(null)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.announcementDetailModal}>
+            <View style={styles.modalHeader}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.modalTitle}>Announcement</Text>
+                <Text style={styles.modalSubtitle}>
+                  {selectedSubject?.class_name || classroom?.class_name || "Classroom"}
+                </Text>
+              </View>
+              <Pressable
+                onPress={() => setSelectedAnnouncement(null)}
+                accessibilityRole="button"
+                accessibilityLabel="Close announcement"
+              >
+                <Feather name="x" size={22} color="#6B6475" />
+              </Pressable>
+            </View>
+            <ScrollView style={{ maxHeight: 440 }} contentContainerStyle={{ paddingBottom: 12 }}>
+              <Text style={styles.announcementDetailTitle}>{selectedAnnouncement?.title}</Text>
+              <Text style={styles.announcementDetailBody}>{selectedAnnouncement?.body}</Text>
+              <Text style={styles.announcementDetailMeta}>
+                Posted by {selectedAnnouncement?.user?.name || "Instructor"}
+                {selectedAnnouncement?.created_at
+                  ? ` · ${new Date(selectedAnnouncement.created_at).toLocaleString()}`
+                  : ""}
+              </Text>
+            </ScrollView>
+            <View style={styles.allAnnouncementsFooter}>
+              <Pressable style={styles.postCancelButton} onPress={() => setSelectedAnnouncement(null)}>
+                <Text style={styles.postCancelText}>Close</Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* CREATE ANNOUNCEMENT MODAL */}
+      <Modal visible={announcementModalVisible} transparent animationType="fade" onRequestClose={() => setAnnouncementModalVisible(false)}>
+        <View style={styles.modalBackdrop}>
+          <View style={styles.postModal}>
+            <View style={styles.modalHeader}>
+              <View><Text style={styles.modalTitle}>Create announcement</Text><Text style={styles.modalSubtitle}>{selectedSubject?.class_name}</Text></View>
+              <Pressable onPress={() => setAnnouncementModalVisible(false)}><Text style={styles.closeButton}>×</Text></Pressable>
+            </View>
+            <Text style={styles.formLabel}>Title <Text style={styles.requiredFieldNote}>(required)</Text></Text>
+            <TextInput value={announcementTitle} onChangeText={setAnnouncementTitle} placeholder="Enter announcement title" style={styles.postInput} maxLength={150} returnKeyType="next" />
+            <Text style={styles.formLabel}>Message <Text style={styles.requiredFieldNote}>(required)</Text></Text>
+            <TextInput value={announcementBody} onChangeText={setAnnouncementBody} placeholder="Write an announcement for your students..." multiline textAlignVertical="top" style={[styles.postInput, styles.postTextArea]} />
+            <Text style={styles.announcementFormHint}>Add both a title and a message before publishing.</Text>
+            <View style={styles.postModalActions}>
+              <Pressable style={styles.postCancelButton} onPress={() => setAnnouncementModalVisible(false)}><Text style={styles.postCancelText}>Cancel</Text></Pressable>
+              <Pressable style={[styles.postSubmitButton, (!announcementTitle.trim() || !announcementBody.trim() || savingPost) && styles.postSubmitDisabled]} onPress={createAnnouncement} disabled={savingPost || !announcementTitle.trim() || !announcementBody.trim()}><Text style={styles.postSubmitText}>{savingPost ? "Publishing..." : "Publish announcement"}</Text></Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* CREATE ACTIVITY MODAL */}
+      <Modal visible={activityModalVisible} transparent animationType="fade" onRequestClose={() => setActivityModalVisible(false)}>
+        <View style={styles.modalBackdrop}>
+          <View style={styles.postModal}>
+            <View style={styles.modalHeader}>
+              <View><Text style={styles.modalTitle}>{selectedActivity ? "Edit activity" : "Create activity"}</Text><Text style={styles.modalSubtitle}>{selectedSubject?.class_name}</Text></View>
+              <Pressable onPress={() => { setActivityModalVisible(false); setSelectedActivity(null); setActivityAttachment(null); setRemoveExistingAttachment(false); }}><Text style={styles.closeButton}>×</Text></Pressable>
+            </View>
+            <Text style={styles.formLabel}>Activity title</Text>
+            <TextInput value={activityTitle} onChangeText={setActivityTitle} placeholder="e.g. Chapter 1 Assignment" style={styles.postInput} maxLength={150} />
+            <Text style={styles.formLabel}>Instructions</Text>
+            <TextInput value={activityDescription} onChangeText={setActivityDescription} placeholder="Describe what students need to do..." multiline textAlignVertical="top" style={[styles.postInput, styles.postTextArea]} />
+            <Text style={styles.formLabel}>Due date (optional, YYYY-MM-DD)</Text>
+            <TextInput value={activityDueDate} onChangeText={setActivityDueDate} placeholder="2026-12-20" style={styles.postInput} autoCapitalize="none" />
+            <Text style={styles.formLabel}>Attach activity file (optional)</Text>
+            <Pressable style={styles.activityFilePicker} onPress={pickActivityAttachment}>
+              <Feather name="upload-cloud" size={17} color="#6D28D9" />
+              <Text style={styles.activityFilePickerText}>
+                {activityAttachment ? "Choose a different file" : "Choose PDF, Word, PowerPoint, or image"}
+              </Text>
+            </Pressable>
+            {selectedActivity?.attachment_original_name && !activityAttachment && !removeExistingAttachment ? (
+              <View style={styles.selectedActivityFile}>
+                <Feather name="paperclip" size={16} color="#6D28D9" />
+                <Text style={styles.selectedActivityFileName} numberOfLines={1}>{selectedActivity.attachment_original_name}</Text>
+                <Pressable onPress={() => setRemoveExistingAttachment(true)} accessibilityLabel="Remove existing attachment">
+                  <Feather name="trash-2" size={17} color="#DC2626" />
+                </Pressable>
+              </View>
+            ) : null}
+            {removeExistingAttachment ? <Text style={styles.activityFileHint}>The existing attachment will be removed when you save.</Text> : null}
+            {activityAttachment ? (
+              <View style={styles.selectedActivityFile}>
+                <Feather name="file-text" size={16} color="#6D28D9" />
+                <Text style={styles.selectedActivityFileName} numberOfLines={1}>{activityAttachment.name}</Text>
+                <Pressable onPress={() => setActivityAttachment(null)} accessibilityLabel="Remove attachment">
+                  <Feather name="x-circle" size={18} color="#9B92A8" />
+                </Pressable>
+              </View>
+            ) : (
+              <Text style={styles.activityFileHint}>Maximum file size: 20 MB. Students can open the attached file from the posted activity.</Text>
+            )}
+            <View style={styles.postModalActions}>
+              <Pressable style={styles.postCancelButton} onPress={() => { setActivityModalVisible(false); setSelectedActivity(null); setActivityAttachment(null); setRemoveExistingAttachment(false); }}><Text style={styles.postCancelText}>Cancel</Text></Pressable>
+              <Pressable style={styles.postSubmitButton} onPress={selectedActivity ? updateActivity : createActivity} disabled={savingPost}><Text style={styles.postSubmitText}>{savingPost ? "Saving..." : selectedActivity ? "Save changes" : "Publish activity"}</Text></Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* ACTIVITY DETAILS MODAL - BOTH INSTRUCTORS AND STUDENTS CAN VIEW */}
+      <Modal visible={!!selectedActivity && !activityModalVisible} transparent animationType="fade" onRequestClose={() => setSelectedActivity(null)}>
+        <View style={styles.modalBackdrop}>
+          <View style={styles.postModal}>
+            <View style={styles.modalHeader}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.modalTitle}>{selectedActivity?.title}</Text>
+                <Text style={styles.modalSubtitle}>{selectedSubject?.class_name}</Text>
+              </View>
+              <Pressable onPress={() => setSelectedActivity(null)}><Text style={styles.closeButton}>×</Text></Pressable>
+            </View>
+            <Text style={styles.formLabel}>Instructions</Text>
+            <Text style={styles.activityDetailText}>{selectedActivity?.description || "No instructions provided."}</Text>
+            <Text style={styles.formLabel}>Due date</Text>
+            <Text style={styles.activityDetailText}>{selectedActivity?.due_date ? new Date(selectedActivity.due_date).toLocaleDateString() : "No due date"}</Text>
+            {selectedActivity?.attachment_original_name ? (
+              <Pressable style={styles.activityFilePicker} onPress={() => openActivityAttachment(selectedActivity)}>
+                <Feather name="download" size={17} color="#6D28D9" />
+                <Text style={styles.activityFilePickerText}>Open / download {selectedActivity.attachment_original_name}</Text>
+              </Pressable>
+            ) : <Text style={styles.activityFileHint}>No attachment for this activity.</Text>}
+            <View style={styles.postModalActions}>
+              {isInstructor && selectedActivity ? <>
+                <Pressable style={styles.postCancelButton} onPress={() => deleteActivity(selectedActivity)}><Text style={[styles.postCancelText, { color: "#DC2626" }]}>Delete</Text></Pressable>
+                <Pressable style={styles.postSubmitButton} onPress={() => beginEditActivity(selectedActivity)}><Text style={styles.postSubmitText}>Edit activity</Text></Pressable>
+              </> : null}
+              {!isInstructor ? <View style={{ width: "100%", gap: 10 }}>
+                <Text style={styles.formLabel}>Your work</Text>
+                {mySubmission ? <View style={styles.studentSubmissionStatus}>
+                  <Text style={styles.studentSubmissionSubmitted}>Submitted</Text>
+                  <Text style={styles.activityFileHint}>{mySubmission.original_name}</Text>
+                  <Text style={styles.activityFileHint}>Turned in: {new Date(mySubmission.submitted_at).toLocaleString()}</Text>
+                </View> : <Text style={styles.studentSubmissionMissing}>Missing</Text>}
+                {selectedActivity?.due_date && new Date() > new Date(`${selectedActivity.due_date.slice(0, 10)}T23:59:59`) ? (
+                  <Text style={styles.studentSubmissionLate}>Work cannot be turned in after the due date.</Text>
+                ) : <>
+                  <Pressable style={styles.activityFilePicker} onPress={pickSubmissionFile}>
+                    <Feather name="upload-cloud" size={17} color="#6D28D9" />
+                    <Text style={styles.activityFilePickerText}>{submissionFile ? submissionFile.name : mySubmission ? "Choose replacement file" : "Choose your completed work"}</Text>
+                  </Pressable>
+                  <Text style={styles.activityFileHint}>PDF, Word, PowerPoint, text, or image · Maximum 20 MB</Text>
+                  <Pressable style={[styles.postSubmitButton, (!submissionFile || submissionSaving) && { opacity: 0.55 }]} disabled={!submissionFile || submissionSaving} onPress={submitActivityWork}>
+                    <Text style={styles.postSubmitText}>{submissionSaving ? "Submitting..." : mySubmission ? "Resubmit Activity" : "Turn in"}</Text>
+                  </Pressable>
+                </>}
+                <Pressable style={styles.postCancelButton} onPress={() => setSelectedActivity(null)}><Text style={styles.postCancelText}>Close</Text></Pressable>
+              </View> : null}
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* PER-DOCUMENT AI MODAL */}
+      <Modal
+        visible={!!selectedNotification}
+        transparent
+        animationType="fade"
+        onRequestClose={() => { setSelectedNotification(null); setNotificationDetail(null); }}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.notificationDetailModal}>
+            <View style={styles.notificationDetailHeader}>
+              <View style={styles.notificationIcon}>
+                <Feather
+                  name={
+                    selectedNotification?.data?.event_type === "grade" ? "award" :
+                    selectedNotification?.data?.event_type === "announcement" ? "bell" :
+                    (selectedNotification?.data?.event_type === "material" || selectedNotification?.data?.event_type === "file") ? "file" : "clipboard"
+                  }
+                  size={20}
+                  color="#6D28D9"
+                />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.notificationDetailTitle}>
+                  {selectedNotification?.data?.title || "Classroom update"}
+                </Text>
+                <Text style={styles.notificationDetailMeta}>
+                  {selectedNotification?.created_at ? new Date(selectedNotification.created_at).toLocaleString() : ""}
+                </Text>
+              </View>
+              <Pressable onPress={() => { setSelectedNotification(null); setNotificationDetail(null); }}>
+                <Feather name="x" size={22} color="#6B6475" />
+              </Pressable>
+            </View>
+
+            <ScrollView style={{ maxHeight: 420 }} contentContainerStyle={{ paddingBottom: 8 }}>
+              {notificationDetailLoading ? (
+                <View style={{ paddingVertical: 28, alignItems: "center" }}>
+                  <ActivityIndicator color="#6D28D9" />
+                  <Text style={styles.muted}>Loading notification details...</Text>
+                </View>
+              ) : (
+                <>
+                  <Text style={styles.notificationDetailHeading}>
+                    {notificationDetail?.title || selectedNotification?.data?.message || "Classroom update"}
+                  </Text>
+                  {!!notificationDetail?.body && (
+                    <Text style={styles.notificationDetailBody}>{notificationDetail.body}</Text>
+                  )}
+                  {!!notificationDetail?.description && (
+                    <Text style={styles.notificationDetailBody}>{notificationDetail.description}</Text>
+                  )}
+                  {!!notificationDetail?.original_name && (
+                    <Text style={styles.notificationDetailBody}>File: {notificationDetail.original_name}</Text>
+                  )}
+                  {!!notificationDetail?.attachment_original_name && (
+                    <Text style={styles.notificationDetailBody}>Attachment: {notificationDetail.attachment_original_name}</Text>
+                  )}
+                  {!!selectedNotification?.data?.message && (
+                    <Text style={styles.notificationDetailBody}>
+                      {notificationDetail?.body || notificationDetail?.description ? "" : selectedNotification.data.message}
+                    </Text>
+                  )}
+                  {selectedNotification?.data?.event_type === "grade" && (
+                    <Text style={styles.notificationDetailBody}>
+                      {selectedNotification.data.message}
+                    </Text>
+                  )}
+                  {!notificationDetail && (
+                    <Text style={styles.notificationDetailBody}>
+                      {selectedNotification?.data?.message || "The notification details are not available. The original update may have been removed."}
+                    </Text>
+                  )}
+                </>
+              )}
+            </ScrollView>
+
+            <Pressable
+              style={styles.modalDoneButton}
+              onPress={() => { setSelectedNotification(null); setNotificationDetail(null); }}
+            >
+              <Text style={styles.modalDoneText}>Close</Text>
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
+
+      <Modal
+        visible={aiModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={closeAIModal}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.aiModal}>
+            <View style={styles.modalHeader}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.modalTitle}>
+                  {aiModalMode === "questions"
+                    ? "Possible Questions & Answers"
+                    : "Practice Quiz"}
+                </Text>
+                <Text style={styles.modalSubtitle}>
+                  {selectedMaterial?.original_name}
+                </Text>
+              </View>
+
+              <Pressable onPress={closeAIModal}>
+                <Text style={styles.closeButton}>×</Text>
+              </Pressable>
+            </View>
+
+            {aiModalMode === "questions" ? (
+              <View style={styles.aiModalContent}>
+                <View style={styles.aiFeatureIcon}>
+                  <Feather
+                    name="book-open"
+                    size={27}
+                    color="#6D28D9"
+                  />
+                </View>
+
+                <Text style={styles.aiModalHeading}>
+                  Study questions from this document
+                </Text>
+                <Text style={styles.aiModalDescription}>
+                  Classora will analyze this specific classroom document and
+                  generate possible examination questions with their answers.
+                </Text>
+
+                <View style={styles.aiInfoBox}>
+                  <Text style={styles.aiInfoTitle}>What you can study</Text>
+                  <Text style={styles.aiInfoText}>
+                    • Possible examination questions
+                  </Text>
+                  <Text style={styles.aiInfoText}>
+                    • Answers directly underneath each question
+                  </Text>
+                  <Text style={styles.aiInfoText}>
+                    • Important concepts from the document
+                  </Text>
+                  <Text style={styles.aiInfoText}>
+                    • Questions based on this document only
+                  </Text>
+                </View>
+              </View>
+            ) : (
+              <View style={styles.aiModalContent}>
+                <View style={styles.aiFeatureIcon}>
+                  <Feather
+                    name="check-square"
+                    size={27}
+                    color="#6D28D9"
+                  />
+                </View>
+
+                <Text style={styles.aiModalHeading}>
+                  Test your understanding
+                </Text>
+                <Text style={styles.aiModalDescription}>
+                  Generate a practice quiz based on this uploaded classroom
+                  document. Answer the questions and check your results.
+                </Text>
+
+                <View style={styles.aiInfoBox}>
+                  <Text style={styles.aiInfoTitle}>Practice quiz features</Text>
+                  <Text style={styles.aiInfoText}>
+                    • Automatically generated questions
+                  </Text>
+                  <Text style={styles.aiInfoText}>
+                    • Multiple-choice answers
+                  </Text>
+                  <Text style={styles.aiInfoText}>
+                    • Automatic scoring
+                  </Text>
+                  <Text style={styles.aiInfoText}>
+                    • Correct answers after submission
+                  </Text>
+                  <Text style={styles.aiInfoText}>
+                    • Option to retake the quiz
+                  </Text>
+                </View>
+              </View>
+            )}
+
+            <View style={styles.aiModalFooter}>
+              <Text style={styles.demoNote}>
+                AI generation and quiz functions still need to be connected to
+                your Laravel AI endpoints.
+              </Text>
+
+              <Pressable
+                style={styles.modalDoneButton}
+                onPress={closeAIModal}
+              >
+                <Text style={styles.modalDoneText}>Close</Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  postActionButton: { flexDirection: "row", alignItems: "center", gap: 5, backgroundColor: "#6D28D9", paddingHorizontal: 11, paddingVertical: 7, borderRadius: 9 },
+  postActionText: { color: "#FFFFFF", fontSize: 12, fontWeight: "700" },
+  postedAnnouncement: { backgroundColor: "#FAF8FF", borderWidth: 1, borderColor: "#E9DDFE", borderRadius: 12, padding: 14, marginTop: 10 },
+  announcementTitle: { color: "#2F2048", fontSize: 15, fontWeight: "700" },
+  announcementBody: { color: "#625A70", fontSize: 13, lineHeight: 20, marginTop: 6 },
+  announcementMeta: { color: "#938AA1", fontSize: 11, marginTop: 9 },
+  postModal: { width: "100%", maxWidth: 560, backgroundColor: "#FFFFFF", borderRadius: 18, padding: 22, maxHeight: "90%" },
+  formLabel: { color: "#3B3150", fontSize: 13, fontWeight: "700", marginTop: 14, marginBottom: 6 },
+  postInput: { borderWidth: 1, borderColor: "#DDD6E8", borderRadius: 10, paddingHorizontal: 12, paddingVertical: 11, color: "#302642", fontSize: 14, backgroundColor: "#FFFFFF" },
+  formInput: { borderWidth: 1, borderColor: "#DDD6E8", borderRadius: 10, paddingHorizontal: 12, paddingVertical: 11, color: "#302642", fontSize: 14, backgroundColor: "#FFFFFF", width: "100%" },
+  postTextArea: { minHeight: 110, maxHeight: 190 },
+  activityFilePicker: { flexDirection: "row", alignItems: "center", gap: 9, borderWidth: 1, borderStyle: "dashed", borderColor: "#B9A5DE", borderRadius: 10, padding: 13, backgroundColor: "#FAF8FF" },
+  activityFilePickerText: { color: "#6D28D9", fontSize: 12, fontWeight: "700", flexShrink: 1 },
+  selectedActivityFile: { flexDirection: "row", alignItems: "center", gap: 8, marginTop: 9, padding: 10, backgroundColor: "#F1ECFF", borderRadius: 8 },
+  selectedActivityFileName: { flex: 1, color: "#403451", fontSize: 11, fontWeight: "600" },
+  activityFileHint: { color: "#898397", fontSize: 10, marginTop: 7, lineHeight: 15 },
+  postModalActions: { flexDirection: "row", justifyContent: "flex-end", gap: 10, marginTop: 20 },
+  postCancelButton: { borderWidth: 1, borderColor: "#D8D1E2", borderRadius: 9, paddingHorizontal: 15, paddingVertical: 11 },
+  postCancelText: { color: "#625A70", fontWeight: "600" },
+  postSubmitButton: { backgroundColor: "#6D28D9", borderRadius: 9, paddingHorizontal: 16, paddingVertical: 11 },
+  postSubmitDisabled: { opacity: 0.5 },
+  requiredFieldNote: { color: "#8B8495", fontSize: 11, fontWeight: "500" },
+  announcementFormHint: { color: "#898397", fontSize: 11, marginTop: -5, marginBottom: 8 },
+  postSubmitText: { color: "#FFFFFF", fontWeight: "700" },
+  page: { flex: 1, backgroundColor: "#F7F8FC" },
+
+  centered: {
+    flex: 1,
+    justifyContent: "center",
+    alignItems: "center",
+    padding: 24,
+    gap: 14,
+    backgroundColor: "#F8F7FC",
+  },
+
+  header: {
+    minHeight: 76,
+    backgroundColor: "#FFFFFF",
+    borderBottomWidth: 1,
+    borderBottomColor: "#E8E5EF",
+    paddingHorizontal: 28,
+    paddingVertical: 12,
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+  },
+
+  brand: { fontSize: 30, fontWeight: "800", color: "#6D28D9" },
+
+  headerRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 18,
+    maxWidth: "60%",
+  },
+
+  headerClassName: {
+    color: "#35264C",
+    fontSize: 15,
+    fontWeight: "600",
+  },
+
+  avatar: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    backgroundColor: "#6D28D9",
+    justifyContent: "center",
+    alignItems: "center",
+  },
+
+  avatarText: { color: "#FFFFFF", fontSize: 17, fontWeight: "700" },
+
+  profileMenu: {
+    position: "absolute",
+    top: 68,
+    right: 20,
+    width: 250,
+    backgroundColor: "#FFFFFF",
+    borderRadius: 14,
+    padding: 16,
+    borderWidth: 1,
+    borderColor: "#E8E5EF",
+    zIndex: 20,
+    elevation: 8,
+  },
+
+  profileName: { color: "#251342", fontSize: 15, fontWeight: "700" },
+  profileEmail: { color: "#777184", fontSize: 12, marginTop: 4 },
+
+  menuDivider: {
+    height: 1,
+    backgroundColor: "#EEEAF5",
+    marginVertical: 10,
+  },
+
+  menuItem: { paddingVertical: 12 },
+  menuText: { color: "#35264C", fontSize: 14 },
+  logoutText: { color: "#DC2626", fontSize: 14, fontWeight: "600" },
+
+  body: { flex: 1, flexDirection: "row" },
+
+  sidebar: {
+    width: 285,
+    backgroundColor: "#FFFFFF",
+    borderRightWidth: 1,
+    borderRightColor: "#E8E5EF",
+    paddingHorizontal: 20,
+    paddingTop: 18,
+  },
+
+  accordionHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingVertical: 12,
+    paddingHorizontal: 10,
+    gap: 12,
+    borderRadius: 8,
+  },
+
+  accordionTitle: {
+    color: "#35264C",
+    fontSize: 14,
+    fontWeight: "600",
+    flex: 1,
+  },
+  sidebarCountBadge: {
+    minWidth: 20,
+    height: 20,
+    paddingHorizontal: 5,
+    borderRadius: 10,
+    backgroundColor: "#DC2626",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  sidebarCountText: { color: "#FFFFFF", fontSize: 10, fontWeight: "800" },
+
+  accordionContent: {
+    paddingLeft: 10,
+    paddingTop: 4,
+    paddingBottom: 8,
+  },
+  sidebarDivider: { height: 1, backgroundColor: "#EEEAF5" },
+
+  subjectSideItem: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingVertical: 9,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    gap: 10,
+  },
+
+  subjectSideItemActive: { backgroundColor: "#F1ECFF" },
+  subjectSideText: { color: "#625A70", fontSize: 12, flex: 1 },
+
+  memberList: { paddingLeft: 8, paddingTop: 10 },
+
+  subheading: {
+    color: "#35264C",
+    fontSize: 12,
+    fontWeight: "700",
+    marginBottom: 8,
+  },
+
+  sidebarHint: {
+    color: "#898397",
+    fontSize: 12,
+    lineHeight: 18,
+    marginVertical: 8,
+  },
+
+  personRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingVertical: 8,
+  },
+
+  smallAvatar: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: "#EDE9FE",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  smallAvatarText: { color: "#6D28D9", fontWeight: "700" },
+  personDetails: { flex: 1 },
+  personName: { color: "#302342", fontWeight: "600", fontSize: 12 },
+  creatorLabel: { color: "#7C3AED", fontSize: 10, marginTop: 3 },
+
+  messageIconButton: {
+    width: 34,
+    height: 34,
+    borderRadius: 9,
+    backgroundColor: "#F1ECFF",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  workspace: { flex: 1, minWidth: 0 },
+  toolbar: { height: 48, justifyContent: "center", paddingHorizontal: 20 },
+  sidebarToggle: { width: 42, height: 40, justifyContent: "center" },
+  mainScroll: { flex: 1 },
+
+  mainContent: {
+    paddingHorizontal: 28,
+    paddingBottom: 40,
+    gap: 20,
+  },
+
+  pageHeadingRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: 4,
+  },
+
+  pageTitle: { color: "#302342", fontSize: 27, fontWeight: "700" },
+
+  subjectSubtitle: { color: "#898397", fontSize: 13, marginTop: 7 },
+
+  /* DASHBOARD */
+
+  dashboardHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+    marginBottom: 2,
+  },
+
+  dashboardGrid: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 16,
+    width: "100%",
+  },
+  // Instructor columns stretch to one shared height so the Calendar and
+  // Posted Activities cards finish on the same horizontal line.
+  instructorDashboardGrid: { alignItems: "stretch" },
+  instructorDashboardSideColumn: { alignSelf: "stretch" },
+  instructorDashboardMainColumn: { alignSelf: "stretch" },
+  instructorCalendarCard: { flex: 1, minHeight: 320 },
+  instructorPostsRow: { flex: 1, minHeight: 0 },
+  instructorActivitiesFeatureCard: { flex: 1, minHeight: 320 },
+
+  // Student dashboard sizing only; instructor layout remains unchanged.
+  studentDashboardGrid: { alignItems: "stretch" },
+  // Keep the three student dashboard columns level at the bottom.
+  studentDashboardSideColumn: { height: 420 },
+  studentDashboardMainColumn: { height: 420 },
+  studentDashboardRightColumn: { height: 420 },
+  studentDashboardHalfCard: { flex: 1, minHeight: 0, height: undefined },
+  studentDashboardAnnouncementCard: { minHeight: 175 },
+  studentDashboardCalendarCard: { flex: 1, minHeight: 0 },
+  studentDashboardActivitiesCard: { height: 420, minHeight: 420 },
+  studentDashboardCompletedCard: { flex: 1, minHeight: 0, justifyContent: "flex-start" },
+
+  dashboardSideColumn: {
+    flex: 0.85,
+    minWidth: 180,
+    gap: 16,
+  },
+
+  dashboardMainColumn: {
+    flex: 1.7,
+    minWidth: 260,
+    gap: 16,
+  },
+
+  postsRow: {
+    flexDirection: "column",
+    alignItems: "stretch",
+    gap: 14,
+    width: "100%",
+  },
+
+  equalPostCard: { flex: 1, minWidth: 0, minHeight: 180 },
+
+  submissionNotice: {
+    marginTop: 14,
+    padding: 14,
+    borderRadius: 10,
+    backgroundColor: "#F8F6FC",
+  },
+
+  submissionNoticeText: {
+    color: "#898397",
+    fontSize: 12,
+    lineHeight: 18,
+  },
+
+  submissionItem: {
+    marginTop: 14,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: "#EEE9F5",
+  },
+
+  submissionTopRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: 12,
+  },
+
+  submissionPercent: {
+    color: "#6D28D9",
+    fontSize: 15,
+    fontWeight: "700",
+  },
+
+  submissionPending: {
+    color: "#A1A1AA",
+    fontSize: 11,
+    fontWeight: "600",
+  },
+
+  progressTrack: {
+    height: 8,
+    backgroundColor: "#EEE9F5",
+    borderRadius: 8,
+    overflow: "hidden",
+    marginTop: 9,
+  },
+
+  progressFill: {
+    height: "100%",
+    backgroundColor: "#6D28D9",
+    borderRadius: 8,
+  },
+
+  submissionMeta: {
+    color: "#898397",
+    fontSize: 11,
+    marginTop: 7,
+    lineHeight: 16,
+  },
+
+  dashboardRightColumn: {
+    flex: 0.9,
+    minWidth: 190,
+    gap: 16,
+  },
+
+  dashboardCard: {
+    backgroundColor: "#FFFFFF",
+    borderRadius: 15,
+    borderWidth: 1,
+    borderColor: "#E7E1F0",
+    padding: 16,
+  },
+
+  dashboardCardHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 9,
+  },
+
+  dashboardCardTitle: {
+    color: "#302342",
+    fontSize: 14,
+    fontWeight: "700",
+    flexShrink: 1,
+  },
+
+  dashboardSectionHeader: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: 8,
+    flexWrap: "wrap",
+  },
+
+  sectionCount: {
+    color: "#898397",
+    fontSize: 10,
+  },
+
+  dashboardEmpty: {
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 27,
+    paddingHorizontal: 12,
+  },
+
+  dashboardEmptySmall: {
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 22,
+    paddingHorizontal: 8,
+  },
+
+  dashboardEmptyIcon: {
+    width: 52,
+    height: 52,
+    borderRadius: 15,
+    backgroundColor: "#F1ECFF",
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: 11,
+  },
+
+  deadlineEmptyIcon: {
+    width: 48,
+    height: 48,
+    borderRadius: 14,
+    backgroundColor: "#FFF7ED",
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: 10,
+  },
+
+  completedEmptyIcon: {
+    width: 48,
+    height: 48,
+    borderRadius: 14,
+    backgroundColor: "#F0FDF4",
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: 10,
+  },
+
+  dashboardEmptyTitle: {
+    color: "#35264C",
+    fontSize: 13,
+    fontWeight: "700",
+    textAlign: "center",
+  },
+
+  dashboardEmptyText: {
+    color: "#898397",
+    fontSize: 11,
+    lineHeight: 17,
+    textAlign: "center",
+    marginTop: 7,
+  },
+
+  activityCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    paddingVertical: 14,
+    borderBottomWidth: 1,
+    borderBottomColor: "#F0ECF7",
+  },
+
+  activityIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: 10,
+    backgroundColor: "#F1ECFF",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  deadlineIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: 10,
+    backgroundColor: "#FFF7ED",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  completedIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: 10,
+    backgroundColor: "#F0FDF4",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  activityTitle: {
+    color: "#35264C",
+    fontSize: 13,
+    fontWeight: "700",
+  },
+
+  activityDescription: {
+    color: "#898397",
+    fontSize: 11,
+    marginTop: 4,
+  },
+
+  activityAttachmentButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    alignSelf: "flex-start",
+    gap: 6,
+    marginTop: 8,
+    paddingVertical: 5,
+    paddingHorizontal: 8,
+    borderRadius: 7,
+    backgroundColor: "#F1ECFF",
+    maxWidth: "100%",
+  },
+  activityAttachmentText: { color: "#6D28D9", fontSize: 11, fontWeight: "700", flexShrink: 1 },
+  activityDetailText: { color: "#625A70", fontSize: 13, lineHeight: 21, marginTop: 2 },
+  studentSubmissionStatus: { padding: 11, backgroundColor: "#F0FDF4", borderRadius: 9 },
+  studentSubmissionSubmitted: { color: "#15803D", fontWeight: "800", fontSize: 13 },
+  studentSubmissionMissing: { color: "#DC2626", fontSize: 12, fontWeight: "800", backgroundColor: "#FEF2F2", padding: 9, borderRadius: 8 },
+  studentSubmissionLate: { color: "#B91C1C", fontSize: 12, fontWeight: "600", backgroundColor: "#FEF2F2", padding: 10, borderRadius: 8 },
+
+  todayDate: {
+    color: "#898397",
+    fontSize: 11,
+    marginTop: 13,
+  },
+
+  calendarHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginTop: 5,
+    marginBottom: 3,
+  },
+
+  calendarMonth: {
+    color: "#35264C",
+    fontSize: 12,
+    fontWeight: "700",
+  },
+
+  calendarControls: {
+    flexDirection: "row",
+    gap: 5,
+  },
+
+  calendarArrow: {
+    width: 25,
+    height: 25,
+    borderRadius: 7,
+    backgroundColor: "#F5F1FF",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  calendarGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+  },
+
+  calendarWeekday: {
+    width: "14.2857%",
+    textAlign: "center",
+    color: "#A19AAA",
+    fontSize: 10,
+    fontWeight: "700",
+    paddingVertical: 0,
+  },
+
+  calendarCell: {
+    width: "14.2857%",
+    height: 18,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  calendarDay: {
+    width: 18,
+    height: 18,
+    borderRadius: 12,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  calendarToday: {
+    backgroundColor: "#6D28D9",
+  },
+
+  calendarSelected: { borderWidth: 1.5, borderColor: "#6D28D9" },
+  calendarSelectedText: { fontWeight: "800" },
+  calendarDueDot: { position: "absolute", bottom: 1, width: 6, height: 6, borderRadius: 3, backgroundColor: "#DC2626" },
+  calendarSelectedList: { marginTop: 1, paddingVertical: 2, paddingHorizontal: 4, borderRadius: 8, backgroundColor: "#FAF8FF" },
+  calendarSelectedHeading: { color: "#302342", fontSize: 10, fontWeight: "800", marginBottom: 2 },
+  calendarDueText: { color: "#B91C1C", fontSize: 11, lineHeight: 17, marginTop: 3 },
+  scheduleItem: { flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 9, borderBottomWidth: 1, borderBottomColor: "#F0ECF5" },
+  scheduleDateBadge: { width: 42, height: 45, borderRadius: 9, alignItems: "center", justifyContent: "center", backgroundColor: "#FEE2E2" },
+  scheduleDateDay: { color: "#B91C1C", fontSize: 17, fontWeight: "800" },
+  scheduleDateMonth: { color: "#B91C1C", fontSize: 9, fontWeight: "700", textTransform: "uppercase" },
+  scheduleDueText: { color: "#B91C1C", fontSize: 10, marginTop: 3 },
+  announcementCompactCard: { width: "100%", padding: 13, flexShrink: 0, overflow: "hidden" },
+  announcementPreviewList: { flexGrow: 0, flexShrink: 1, overflow: "hidden" },
+  viewAllAnnouncementsButton: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 5, paddingVertical: 9, marginTop: 7, borderTopWidth: 1, borderTopColor: "#EEE8F7" },
+  viewAllAnnouncementsText: { color: "#6D28D9", fontSize: 12, fontWeight: "700" },
+  allAnnouncementsModal: { width: "100%", maxWidth: 620, maxHeight: "85%", backgroundColor: "#FFFFFF", borderRadius: 18, padding: 20 },
+  allAnnouncementsScroll: { flexGrow: 0, flexShrink: 1, maxHeight: 560 },
+  allAnnouncementsContent: { paddingBottom: 6 },
+  allAnnouncementsFooter: { flexDirection: "row", justifyContent: "flex-end", paddingTop: 12, marginTop: 8, borderTopWidth: 1, borderTopColor: "#EEEAF5" },
+  dashboardTopPairCard: { minHeight: 230 },
+  calendarFeatureCard: { minHeight: 0, flexShrink: 1 },
+  activitiesFeatureCard: { width: "100%", minHeight: 320, padding: 20, borderColor: "#D8C8F5", borderWidth: 1.5 },
+
+  calendarDayText: {
+    color: "#625A70",
+    fontSize: 10,
+  },
+
+  calendarTodayText: {
+    color: "#FFFFFF",
+    fontWeight: "700",
+  },
+
+  calendarLegend: { flexDirection: "row", alignItems: "center", gap: 6, alignSelf: "flex-end", marginTop: 0 },
+  calendarLegendDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: "#DC2626" },
+  calendarLegendText: { color: "#898397", fontSize: 10 },
+  calendarHint: {
+    color: "#A19AAA",
+    fontSize: 8,
+    lineHeight: 11,
+    textAlign: "center",
+    marginTop: 0,
+  },
+
+  detailRow: {
+    paddingVertical: 11,
+    borderBottomWidth: 1,
+    borderBottomColor: "#F0ECF7",
+    gap: 5,
+  },
+
+  detailLabel: {
+    color: "#898397",
+    fontSize: 10,
+  },
+
+  detailValue: {
+    color: "#35264C",
+    fontSize: 12,
+    fontWeight: "600",
+  },
+
+  copyCodeText: {
+    color: "#6D28D9",
+    fontSize: 12,
+    fontWeight: "700",
+  },
+
+  homeRoomsHeader: {
+    width: "100%",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    marginBottom: 24,
+  },
+  roomCount: {
+    color: "#6D28D9",
+    fontSize: 13,
+    fontWeight: "700",
+    backgroundColor: "#F2ECFF",
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 20,
+  },
+  roomCardTopRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    marginBottom: 17,
+  },
+  roomTypeBadge: {
+    backgroundColor: "rgba(255,255,255,0.2)",
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 14,
+  },
+  roomTypeText: { color: "#FFFFFF", fontSize: 10, fontWeight: "700" },
+  roomLevelText: { color: "#777084", fontSize: 12, marginBottom: 12 },
+
+  cardsGrid: {
+    width: "100%",
+    flexDirection: "row",
+    flexWrap: "wrap",
+    columnGap: 18,
+    rowGap: 18,
+    alignItems: "stretch",
+  },
+
+  classCard: {
+    width: "31%",
+    minWidth: 210,
+    flexShrink: 1,
+    backgroundColor: "#FFFFFF",
+    borderRadius: 15,
+    borderWidth: 1,
+    borderColor: "#DCD9E2",
+    overflow: "visible",
+    marginBottom: 4,
+  },
+
+  cardBanner: {
+    minHeight: 125,
+    borderTopLeftRadius: 14,
+    borderTopRightRadius: 14,
+    padding: 17,
+    justifyContent: "center",
+  },
+
+  cardTitle: { color: "#FFFFFF", fontSize: 20, fontWeight: "600" },
+  cardSection: {
+    color: "#FFFFFF",
+    fontSize: 13,
+    fontWeight: "700",
+    marginTop: 7,
+  },
+  cardInstructor: { color: "#FFFFFF", fontSize: 12, marginTop: 5 },
+  cardBody: { minHeight: 75, justifyContent: "center", padding: 15 },
+  cardOpenText: { color: "#7C3AED", fontSize: 12, fontWeight: "600" },
+
+  cardFooter: {
+    height: 54,
+    borderTopWidth: 1,
+    borderTopColor: "#EEEAF5",
+    flexDirection: "row",
+    justifyContent: "flex-end",
+    alignItems: "center",
+    paddingHorizontal: 12,
+    gap: 20,
+  },
+
+  cardAction: { padding: 5 },
+
+  cardDropdown: {
+    position: "absolute",
+    right: 8,
+    bottom: 48,
+    width: 175,
+    backgroundColor: "#FFFFFF",
+    borderRadius: 10,
+    paddingVertical: 5,
+    borderWidth: 1,
+    borderColor: "#E8E5EF",
+    zIndex: 20,
+    elevation: 10,
+  },
+
+  dropdownItem: { paddingHorizontal: 13, paddingVertical: 11 },
+  dropdownText: { color: "#35264C", fontSize: 12 },
+
+  subjectHeader: { marginBottom: 5 },
+
+  classroomTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+  },
+
+  roleBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: 20,
+  },
+
+  instructorBadge: { backgroundColor: "#F1ECFF" },
+  studentBadge: { backgroundColor: "#EFF6FF" },
+
+  roleBadgeText: { fontSize: 11, fontWeight: "700" },
+
+  filesPanel: {
+    backgroundColor: "#FFFFFF",
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: "#E7E1F0",
+    padding: 22,
+  },
+
+  filesHeadingRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+  },
+
+  filesTitle: { color: "#302342", fontSize: 20, fontWeight: "700" },
+  filesSubtitle: { color: "#898397", fontSize: 12, marginTop: 6 },
+
+  uploadButton: {
+    backgroundColor: "#6D28D9",
+    borderRadius: 9,
+    paddingHorizontal: 13,
+    paddingVertical: 11,
+    minWidth: 110,
+    alignItems: "center",
+  },
+
+  uploadButtonContent: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+  },
+
+  uploadButtonText: { color: "#FFFFFF", fontSize: 12, fontWeight: "700" },
+  disabledButton: { opacity: 0.6 },
+
+  materialsDivider: {
+    height: 1,
+    backgroundColor: "#F0ECF7",
+    marginTop: 20,
+  },
+
+  materialSummary: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    backgroundColor: "#FAF8FF",
+    padding: 13,
+    borderRadius: 11,
+    marginTop: 16,
+  },
+
+  summaryIcon: {
+    width: 38,
+    height: 38,
+    borderRadius: 10,
+    backgroundColor: "#F1ECFF",
+    justifyContent: "center",
+    alignItems: "center",
+  },
+
+  summaryTitle: { color: "#35264C", fontSize: 13, fontWeight: "700" },
+  summarySubtitle: { color: "#898397", fontSize: 11, marginTop: 3 },
+
+  emptyFiles: {
+    minHeight: 190,
+    justifyContent: "center",
+    alignItems: "center",
+    padding: 20,
+  },
+
+  emptyTitle: {
+    color: "#35264C",
+    fontSize: 16,
+    fontWeight: "700",
+    marginTop: 10,
+  },
+
+  emptyDescription: {
+    color: "#898397",
+    textAlign: "center",
+    marginTop: 8,
+    fontSize: 12,
+    lineHeight: 19,
+    maxWidth: 440,
+  },
+
+  emptyUploadButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: "#6D28D9",
+    borderRadius: 9,
+    paddingHorizontal: 15,
+    paddingVertical: 11,
+    marginTop: 18,
+  },
+
+  emptyUploadText: { color: "#FFFFFF", fontSize: 12, fontWeight: "700" },
+
+  materialList: { gap: 14, paddingTop: 18 },
+
+  materialCard: {
+    borderWidth: 1,
+    borderColor: "#E9E4F0",
+    borderRadius: 13,
+    padding: 16,
+    backgroundColor: "#FFFFFF",
+  },
+
+  materialTopRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+  },
+
+  materialFileIcon: {
+    width: 46,
+    height: 46,
+    borderRadius: 11,
+    backgroundColor: "#F1ECFF",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  materialInfo: { flex: 1 },
+  materialName: { color: "#302342", fontSize: 14, fontWeight: "700" },
+  materialDate: { color: "#898397", fontSize: 11, marginTop: 5 },
+
+  documentNumber: {
+    width: 27,
+    height: 27,
+    borderRadius: 14,
+    backgroundColor: "#F1ECFF",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  documentNumberText: {
+    color: "#6D28D9",
+    fontSize: 11,
+    fontWeight: "700",
+  },
+
+  materialDivider: {
+    height: 1,
+    backgroundColor: "#F0ECF7",
+    marginVertical: 14,
+  },
+
+  studyToolsHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+    marginBottom: 10,
+  },
+
+  materialToolsLabel: {
+    color: "#625A70",
+    fontSize: 11,
+    fontWeight: "700",
+  },
+
+  materialActions: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 9,
+  },
+
+  questionButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+    backgroundColor: "#F1ECFF",
+    borderRadius: 8,
+    paddingHorizontal: 13,
+    paddingVertical: 10,
+  },
+
+  questionButtonText: {
+    color: "#6D28D9",
+    fontSize: 11,
+    fontWeight: "700",
+  },
+
+  quizButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+    backgroundColor: "#6D28D9",
+    borderRadius: 8,
+    paddingHorizontal: 13,
+    paddingVertical: 10,
+  },
+
+  quizButtonText: {
+    color: "#FFFFFF",
+    fontSize: 11,
+    fontWeight: "700",
+  },
+
+  contentPanel: {
+    backgroundColor: "#FFFFFF",
+    borderRadius: 18,
+    padding: 24,
+    borderWidth: 1,
+    borderColor: "#E7E1F0",
+  },
+
+  inboxHeadingRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+    marginBottom: 10,
+  },
+  markReadButton: {
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 9,
+    backgroundColor: "#F1ECFF",
+  },
+  refreshInboxButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 9,
+    backgroundColor: "#F1ECFF",
+  },
+  markReadText: { color: "#6D28D9", fontSize: 11, fontWeight: "700" },
+  notificationLoadWarning: {
+    color: "#B91C1C",
+    backgroundColor: "#FEF2F2",
+    borderRadius: 8,
+    padding: 10,
+    marginBottom: 10,
+    fontSize: 12,
+  },
+  notificationRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 12,
+    padding: 15,
+    marginTop: 9,
+    borderWidth: 1,
+    borderColor: "#ECE7F3",
+    borderRadius: 12,
+    backgroundColor: "#FFFFFF",
+  },
+  notificationRowUnread: {
+    backgroundColor: "#FAF8FF",
+    borderColor: "#DCCBFA",
+  },
+  notificationIcon: {
+    width: 38,
+    height: 38,
+    borderRadius: 11,
+    backgroundColor: "#F1ECFF",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  notificationTextWrap: { flex: 1, minWidth: 0 },
+  notificationTitleRow: { flexDirection: "row", alignItems: "center", gap: 8 },
+  notificationTitle: { flex: 1, color: "#302342", fontSize: 13, fontWeight: "700" },
+  notificationMessage: { color: "#625A70", fontSize: 12, lineHeight: 18, marginTop: 5 },
+  notificationDate: { color: "#9891A3", fontSize: 10, marginTop: 7 },
+  unreadDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: "#6D28D9" },
+  conversationRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    padding: 14,
+    marginTop: 8,
+    borderWidth: 1,
+    borderColor: "#ECE7F3",
+    borderRadius: 12,
+    backgroundColor: "#FFFFFF",
+  },
+  conversationDetails: { flex: 1, minWidth: 0 },
+  conversationName: { color: "#302342", fontSize: 13, fontWeight: "700" },
+  conversationPreview: { color: "#898397", fontSize: 11, marginTop: 4 },
+  conversationMeta: { alignItems: "flex-end", gap: 6 },
+  conversationUnreadBadge: {
+    minWidth: 20,
+    height: 20,
+    paddingHorizontal: 5,
+    borderRadius: 10,
+    backgroundColor: "#6D28D9",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  conversationUnreadText: { color: "#FFFFFF", fontSize: 10, fontWeight: "800" },
+  conversationTime: { color: "#9891A3", fontSize: 9 },
+  notificationIntro: {
+    backgroundColor: "#F1ECFF",
+    borderRadius: 12,
+    padding: 16,
+    marginTop: 22,
+  },
+
+  notificationIntroTitle: {
+    color: "#5423A5",
+    fontSize: 15,
+    fontWeight: "700",
+  },
+
+  notificationIntroDescription: {
+    color: "#66537E",
+    fontSize: 12,
+    lineHeight: 19,
+    marginTop: 7,
+  },
+
+  peopleRoleInfo: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 10,
+    backgroundColor: "#F5F1FF",
+    padding: 13,
+    borderRadius: 10,
+    marginTop: 18,
+    marginBottom: 10,
+  },
+
+  peopleRoleText: {
+    flex: 1,
+    color: "#66537E",
+    fontSize: 12,
+    lineHeight: 18,
+  },
+
+  largePersonRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    paddingVertical: 13,
+    borderBottomWidth: 1,
+    borderBottomColor: "#F0ECF7",
+  },
+
+  settingRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingVertical: 18,
+    borderBottomWidth: 1,
+    borderBottomColor: "#F0ECF7",
+  },
+
+  settingTitle: { color: "#35264C", fontSize: 14, fontWeight: "600" },
+  settingAction: { color: "#6D28D9", fontSize: 13, fontWeight: "700" },
+
+  unenrollButton: {
+    alignSelf: "flex-start",
+    marginTop: 24,
+    borderWidth: 1,
+    borderColor: "#FECACA",
+    padding: 12,
+    borderRadius: 9,
+  },
+
+  unenrollText: { color: "#DC2626", fontSize: 13, fontWeight: "600" },
+
+  emptyState: { padding: 35, alignItems: "center" },
+  muted: { color: "#898397", fontSize: 13, textAlign: "center", marginTop: 8 },
+  errorTitle: { color: "#352342", fontSize: 22, fontWeight: "700" },
+
+  primaryButton: {
+    backgroundColor: "#6D28D9",
+    padding: 13,
+    borderRadius: 10,
+  },
+
+  primaryButtonText: { color: "#FFFFFF", fontWeight: "700" },
+  backButton: { padding: 12 },
+  backButtonText: { color: "#6D28D9", fontWeight: "600" },
+
+  quickActionMenu: {
+    position: "absolute",
+    right: 28,
+    bottom: 102,
+    width: 205,
+    backgroundColor: "#FFFFFF",
+    borderRadius: 14,
+    paddingVertical: 6,
+    borderWidth: 1,
+    borderColor: "#E8E5EF",
+    zIndex: 100,
+    elevation: 16,
+  },
+
+  quickActionItem: {
+    minHeight: 48,
+    paddingHorizontal: 16,
+    justifyContent: "center",
+  },
+
+  quickActionText: {
+    color: "#35264C",
+    fontSize: 13,
+    fontWeight: "600",
+  },
+
+  floatingAddButton: {
+    position: "absolute",
+    right: 28,
+    bottom: 28,
+    width: 62,
+    height: 62,
+    borderRadius: 31,
+    backgroundColor: "#6D28D9",
+    alignItems: "center",
+    justifyContent: "center",
+    elevation: 20,
+    zIndex: 101,
+  },
+
+  floatingAddButtonText: {
+    color: "#FFFFFF",
+    fontSize: 38,
+    lineHeight: 42,
+  },
+
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(25, 15, 40, 0.4)",
+    justifyContent: "center",
+    alignItems: "center",
+    padding: 18,
+  },
+
+  chatModal: {
+    width: "100%",
+    maxWidth: 460,
+    height: 520,
+    backgroundColor: "#FFFFFF",
+    borderRadius: 18,
+    padding: 18,
+  },
+
+  aiModal: {
+    width: "100%",
+    maxWidth: 500,
+    backgroundColor: "#FFFFFF",
+    borderRadius: 18,
+    padding: 20,
+  },
+
+  modalHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingBottom: 14,
+    borderBottomWidth: 1,
+    borderBottomColor: "#EEEAF5",
+  },
+
+  modalTitle: { color: "#302342", fontSize: 17, fontWeight: "700" },
+  modalSubtitle: {
+    color: "#898397",
+    fontSize: 11,
+    marginTop: 5,
+    flexShrink: 1,
+  },
+
+  closeButton: {
+    color: "#625A70",
+    fontSize: 28,
+    paddingHorizontal: 6,
+  },
+
+  chatMessages: { flex: 1 },
+  chatMessagesContent: { paddingVertical: 14, gap: 10 },
+
+  chatEmpty: {
+    color: "#898397",
+    textAlign: "center",
+    marginTop: 45,
+    fontSize: 13,
+  },
+
+  chatBubble: {
+    alignSelf: "flex-start",
+    maxWidth: "82%",
+    backgroundColor: "#F1ECFF",
+    padding: 11,
+    borderRadius: 12,
+  },
+
+  myChatBubble: {
+    alignSelf: "flex-end",
+    backgroundColor: "#6D28D9",
+  },
+
+  chatBubbleText: { color: "#35264C", fontSize: 13 },
+  myChatBubbleText: { color: "#FFFFFF" },
+
+  chatTime: {
+    color: "#898397",
+    fontSize: 9,
+    marginTop: 5,
+    textAlign: "right",
+  },
+
+  myChatTime: { color: "#E9DFFF" },
+
+  chatComposer: {
+    flexDirection: "row",
+    alignItems: "flex-end",
+    gap: 8,
+    borderTopWidth: 1,
+    borderTopColor: "#EEEAF5",
+    paddingTop: 12,
+  },
+
+  chatInput: {
+    flex: 1,
+    minHeight: 42,
+    maxHeight: 90,
+    borderWidth: 1,
+    borderColor: "#E8E5EF",
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    color: "#35264C",
+  },
+
+  sendMessageButton: {
+    backgroundColor: "#6D28D9",
+    paddingHorizontal: 15,
+    paddingVertical: 12,
+    borderRadius: 9,
+  },
+
+  sendMessageText: {
+    color: "#FFFFFF",
+    fontSize: 12,
+    fontWeight: "700",
+  },
+
+  demoNote: {
+    color: "#A19AAA",
+    fontSize: 10,
+    marginTop: 9,
+    textAlign: "center",
+    lineHeight: 15,
+  },
+
+  viewAnnouncementHint: {
+    color: "#6D28D9",
+    fontSize: 11,
+    fontWeight: "700",
+    marginTop: 8,
+  },
+  announcementDetailModal: {
+    width: "100%",
+    maxWidth: 620,
+    maxHeight: "80%",
+    backgroundColor: "#FFFFFF",
+    borderRadius: 20,
+    padding: 20,
+    alignSelf: "center",
+  },
+  announcementDetailTitle: {
+    color: "#302342",
+    fontSize: 19,
+    fontWeight: "800",
+    marginTop: 8,
+    marginBottom: 14,
+  },
+  announcementDetailBody: {
+    color: "#625A70",
+    fontSize: 14,
+    lineHeight: 23,
+    marginBottom: 18,
+  },
+  announcementDetailMeta: {
+    color: "#9891A3",
+    fontSize: 11,
+    borderTopWidth: 1,
+    borderTopColor: "#EEEAF5",
+    paddingTop: 12,
+  },
+  notificationDetailModal: {
+    width: "100%",
+    maxWidth: 560,
+    maxHeight: "82%",
+    backgroundColor: "#FFFFFF",
+    borderRadius: 18,
+    padding: 22,
+  },
+  notificationDetailHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    paddingBottom: 16,
+    marginBottom: 16,
+    borderBottomWidth: 1,
+    borderBottomColor: "#EEEAF5",
+  },
+  notificationDetailTitle: { color: "#302342", fontSize: 16, fontWeight: "800" },
+  notificationDetailMeta: { color: "#898397", fontSize: 10, marginTop: 5 },
+  notificationDetailHeading: { color: "#35264C", fontSize: 15, fontWeight: "700", marginBottom: 10 },
+  notificationDetailBody: { color: "#625A70", fontSize: 13, lineHeight: 21, marginBottom: 12 },
+
+  aiModalContent: { paddingVertical: 20 },
+
+  aiFeatureIcon: {
+    width: 52,
+    height: 52,
+    borderRadius: 14,
+    backgroundColor: "#F1ECFF",
+    justifyContent: "center",
+    alignItems: "center",
+    marginBottom: 15,
+  },
+
+  aiModalHeading: {
+    color: "#35264C",
+    fontSize: 16,
+    fontWeight: "700",
+  },
+
+  aiModalDescription: {
+    color: "#777184",
+    fontSize: 13,
+    lineHeight: 21,
+    marginTop: 9,
+  },
+
+  aiInfoBox: {
+    backgroundColor: "#F5F1FF",
+    borderRadius: 12,
+    padding: 16,
+    marginTop: 18,
+    gap: 9,
+  },
+
+  aiInfoTitle: {
+    color: "#5423A5",
+    fontSize: 13,
+    fontWeight: "700",
+    marginBottom: 3,
+  },
+
+  aiInfoText: {
+    color: "#66537E",
+    fontSize: 12,
+    lineHeight: 18,
+  },
+
+  aiModalFooter: {
+    borderTopWidth: 1,
+    borderTopColor: "#EEEAF5",
+    paddingTop: 12,
+    alignItems: "flex-end",
+  },
+
+  modalDoneButton: {
+    backgroundColor: "#6D28D9",
+    borderRadius: 9,
+    paddingHorizontal: 20,
+    paddingVertical: 11,
+    marginTop: 12,
+  },
+
+  modalDoneText: {
+    color: "#FFFFFF",
+    fontSize: 12,
+    fontWeight: "700",
+  },
+});
