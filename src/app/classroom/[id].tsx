@@ -3,7 +3,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as Clipboard from "expo-clipboard";
 import * as DocumentPicker from "expo-document-picker";
 import { router, useLocalSearchParams } from "expo-router";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -19,7 +19,9 @@ import {
   View,
 } from "react-native";
 
-const API_URL = "http://127.0.0.1:8000/api";
+const API_URL =
+  process.env.EXPO_PUBLIC_API_URL ||
+  "http://127.0.0.1:8000/api";
 
 type Classroom = {
   id: number;
@@ -86,6 +88,14 @@ type Conversation = {
     created_at?: string;
   };
   unread_count: number;
+};
+
+type GroupConversation = {
+  id: number;
+  name: string;
+  members?: User[];
+  latest_message?: { body?: string; sender_id?: number; created_at?: string };
+  unread_count?: number;
 };
 
 type Panel =
@@ -191,7 +201,6 @@ export default function ClassroomScreen() {
   const [activePanel, setActivePanel] = useState<Panel>("home");
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [peopleExpanded, setPeopleExpanded] = useState(false);
   const [materialsExpanded, setMaterialsExpanded] = useState(false);
   const [settingsExpanded, setSettingsExpanded] = useState(false);
 
@@ -200,6 +209,13 @@ export default function ClassroomScreen() {
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
 
   const [chatRecipient, setChatRecipient] = useState<User | null>(null);
+  const [selectedGroupConversation, setSelectedGroupConversation] = useState<GroupConversation | null>(null);
+  const [groupConversations, setGroupConversations] = useState<GroupConversation[]>([]);
+  const [groupContacts, setGroupContacts] = useState<User[]>([]);
+  const [selectedGroupContactIds, setSelectedGroupContactIds] = useState<number[]>([]);
+  const [newGroupName, setNewGroupName] = useState("");
+  const [groupCreateModalVisible, setGroupCreateModalVisible] = useState(false);
+  const [groupMessages, setGroupMessages] = useState<Record<number, ChatMessage[]>>({});
   const [messageDraft, setMessageDraft] = useState("");
   const [chatMessages, setChatMessages] = useState<
     Record<number, ChatMessage[]>
@@ -211,6 +227,11 @@ export default function ClassroomScreen() {
   const [selectedNotification, setSelectedNotification] = useState<AppNotification | null>(null);
   const [notificationDetail, setNotificationDetail] = useState<any>(null);
   const [notificationDetailLoading, setNotificationDetailLoading] = useState(false);
+  const [incomingCall, setIncomingCall] = useState<any>(null);
+  const [incomingCallBusy, setIncomingCallBusy] = useState(false);
+  const [outgoingCall, setOutgoingCall] = useState<any>(null);
+  const outgoingCallCancelled = useRef(false);
+  const handledIncomingCallIds = useRef<Set<string>>(new Set());
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [unreadPeopleCount, setUnreadPeopleCount] = useState(0);
   const [messagesLoading, setMessagesLoading] = useState(false);
@@ -239,9 +260,11 @@ export default function ClassroomScreen() {
     !!user?.id &&
     Number(selectedSubject.user_id) === Number(user.id);
 
-  const activeChatMessages = chatRecipient?.id
-    ? chatMessages[chatRecipient.id] || []
-    : [];
+  const activeChatMessages = selectedGroupConversation
+    ? groupMessages[selectedGroupConversation.id] || []
+    : chatRecipient?.id
+      ? chatMessages[chatRecipient.id] || []
+      : [];
 
   // A student sees graded activities under Completed Activities only.
   // Instructors continue to see every activity they posted.
@@ -287,6 +310,35 @@ export default function ClassroomScreen() {
     const timer = setInterval(refreshInbox, 5000);
     return () => clearInterval(timer);
   }, [user?.id]);
+
+  // Incoming calls use an in-app modal (not Alert.alert, which does not
+  // reliably render action buttons on Expo Web). Poll while Classora is open.
+  useEffect(() => {
+    if (!user?.id) return;
+    let active = true;
+    const checkIncomingCalls = async () => {
+      if (!active || incomingCall) return;
+      try {
+        const headers = await getHeaders();
+        const response = await fetch(`${API_URL}/calls/incoming`, { headers });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || !active) return;
+        const nextCall = (data.calls || []).find((call: any) => {
+          const callId = String(call.call_id || "");
+          return callId && !handledIncomingCallIds.current.has(callId);
+        });
+        if (nextCall) {
+          handledIncomingCallIds.current.add(String(nextCall.call_id));
+          setIncomingCall(nextCall);
+        }
+      } catch (error) {
+        console.error("Incoming call check failed:", error);
+      }
+    };
+    void checkIncomingCalls();
+    const timer = setInterval(() => void checkIncomingCalls(), 2500);
+    return () => { active = false; clearInterval(timer); };
+  }, [user?.id, incomingCall]);
 
   // Load the selected classroom's members and documents.
   // The ID dependency prevents unrelated state changes from
@@ -349,13 +401,148 @@ export default function ClassroomScreen() {
       if (!response.ok) throw new Error(data.message || "Unable to load messages.");
       setConversations(data.conversations || []);
       setUnreadPeopleCount(Number(data.unread_people_count || 0));
+      await loadGroupConversations();
     } catch (err) {
       console.error("Conversation loading error:", err);
     }
   }
 
+  async function loadGroupConversations() {
+    try {
+      const headers = await getHeaders();
+      const response = await fetch(`${API_URL}/messages/groups`, { headers });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Unable to load group chats.");
+      setGroupConversations(data.groups || []);
+    } catch (err) {
+      console.error("Group conversation loading error:", err);
+    }
+  }
+
+  async function openCreateGroupChat() {
+    try {
+      const headers = await getHeaders();
+      const response = await fetch(`${API_URL}/messages/contacts`, { headers });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Unable to load classroom members.");
+      setGroupContacts(data.contacts || []);
+      setSelectedGroupContactIds([]);
+      setNewGroupName("");
+      setGroupCreateModalVisible(true);
+    } catch (err) {
+      Alert.alert("Unable to create group", err instanceof Error ? err.message : "Please try again.");
+    }
+  }
+
+  function toggleGroupContact(contactId: number) {
+    setSelectedGroupContactIds((previous) =>
+      previous.includes(contactId)
+        ? previous.filter((id) => id !== contactId)
+        : [...previous, contactId]
+    );
+  }
+
+  async function createGroupChat() {
+    const name = newGroupName.trim();
+    if (!name) {
+      Alert.alert("Group name required", "Enter a name for your group chat.");
+      return;
+    }
+    if (selectedGroupContactIds.length < 1) {
+      Alert.alert("Add members", "Select at least one person for the group chat.");
+      return;
+    }
+    try {
+      const headers = await getHeaders();
+      const response = await fetch(`${API_URL}/messages/groups`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ name, user_ids: selectedGroupContactIds }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Unable to create group chat.");
+      setGroupCreateModalVisible(false);
+      await loadGroupConversations();
+      if (data.group) await openGroupConversation(data.group);
+    } catch (err) {
+      Alert.alert("Group chat not created", err instanceof Error ? err.message : "Please try again.");
+    }
+  }
+
+  async function openGroupConversation(group: GroupConversation) {
+    setChatRecipient(null);
+    setSelectedGroupConversation(group);
+    setMessageDraft("");
+    setMessagesLoading(true);
+    try {
+      const headers = await getHeaders();
+      const response = await fetch(`${API_URL}/messages/groups/${group.id}`, { headers });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Unable to load group chat.");
+      const mappedMessages: ChatMessage[] = (data.messages || []).map((item: any) => ({
+        id: String(item.id),
+        senderId: Number(item.sender_id),
+        text: item.body || "",
+        createdAt: item.created_at
+          ? new Date(item.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+          : "",
+      }));
+      setGroupMessages((previous) => ({ ...previous, [group.id]: mappedMessages }));
+      await loadGroupConversations();
+    } catch (err) {
+      Alert.alert("Group chat error", err instanceof Error ? err.message : "Unable to load group chat.");
+    } finally {
+      setMessagesLoading(false);
+    }
+  }
+
+  async function sendGroupMessage() {
+    const groupId = selectedGroupConversation?.id;
+    const messageText = messageDraft.trim();
+    if (!groupId || !messageText || sendingMessage) return;
+    setSendingMessage(true);
+    try {
+      const headers = await getHeaders();
+      const response = await fetch(`${API_URL}/messages/groups/${groupId}/messages`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ body: messageText }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "Your group message could not be sent.");
+      setMessageDraft("");
+      await openGroupConversation(selectedGroupConversation as GroupConversation);
+      await loadGroupConversations();
+    } catch (err) {
+      Alert.alert("Message not sent", err instanceof Error ? err.message : "Please try again.");
+    } finally {
+      setSendingMessage(false);
+    }
+  }
+
+  async function refreshActiveGroupConversation(groupId: number) {
+    try {
+      const headers = await getHeaders();
+      const response = await fetch(`${API_URL}/messages/groups/${groupId}`, { headers });
+      const data = await response.json();
+      if (!response.ok) return;
+      const mappedMessages: ChatMessage[] = (data.messages || []).map((item: any) => ({
+        id: String(item.id),
+        senderId: Number(item.sender_id),
+        text: item.body || "",
+        createdAt: item.created_at
+          ? new Date(item.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+          : "",
+      }));
+      setGroupMessages((previous) => ({ ...previous, [groupId]: mappedMessages }));
+    } catch (err) {
+      console.error("Active group chat refresh error:", err);
+    }
+  }
+
   async function openConversation(member: User) {
     if (!member.id || member.id === user?.id) return;
+    setSelectedGroupConversation(null);
     setChatRecipient(member);
     setMessageDraft("");
     setMessagesLoading(true);
@@ -408,7 +595,33 @@ export default function ClassroomScreen() {
     return () => clearInterval(timer);
   }, [chatRecipient?.id]);
 
+  useEffect(() => {
+    if (!selectedGroupConversation?.id) return;
+    const refresh = () => void refreshActiveGroupConversation(selectedGroupConversation.id);
+    const timer = setInterval(refresh, 4000);
+    return () => clearInterval(timer);
+  }, [selectedGroupConversation?.id]);
+
   async function openNotificationDetails(notification: AppNotification) {
+    const notificationData = notification.data || ({} as AppNotification["data"]);
+    const eventType = String(notificationData.event_type || notification.type || "").toLowerCase();
+    if (eventType === "call_invitation" || notification.type === "call_invitation") {
+      const callId = String(notificationData.call_id || "");
+      if (!callId) {
+        Alert.alert("Call unavailable", "This call notification is missing its call ID. Ask the caller to send a new invitation.");
+        return;
+      }
+      handledIncomingCallIds.current.add(callId);
+      setIncomingCall({
+        call_id: callId,
+        caller_id: notificationData.caller_id,
+        caller_name: String(notificationData.caller_name || "Someone"),
+        call_type: String(notificationData.call_type || "audio"),
+        room_id: String(notificationData.room_id || ""),
+        status: String(notificationData.status || "ringing"),
+      });
+      return;
+    }
     setSelectedNotification(notification);
     setNotificationDetail(null);
     setNotificationDetailLoading(true);
@@ -1113,7 +1326,13 @@ export default function ClassroomScreen() {
       if (!response.ok) throw new Error(data.message || "Unable to save this grade.");
       const updated = data.submission || { ...selectedGradingSubmission, grade: numericGrade, feedback: gradeFeedback.trim(), status: "graded", graded_at: new Date().toISOString() };
       setGradingSubmissions((current) => current.map((item) => item.id === updated.id ? updated : item));
-      setSelectedGradingSubmission(updated);
+
+      // Close the review form after a successful save. The updated grade
+      // remains visible beside the student's submission in the list.
+      setSelectedGradingSubmission(null);
+      setGradeValue("");
+      setGradeFeedback("");
+
       // Refresh the activity feed so the student's graded/completed state
       // and grade are based on the saved server response.
       await loadClassroomPosts(gradingClassroomId);
@@ -1154,9 +1373,14 @@ export default function ClassroomScreen() {
     setSelectedMenuId(null);
   }
 
-  // Opening a classroom card now opens the dashboard, not Class Materials.
+  // A classroom card always opens the classroom dashboard.
+  // Grading is a separate section and is only opened from the Grading sidebar item.
   function openSubjectCard(item: Classroom) {
+    setGradingClassroomId(null);
+    setGradingActivity(null);
+    setSelectedGradingSubmission(null);
     selectSubject(item, "classroom");
+    setActivePanel("classroom");
     setCalendarDate(new Date());
   }
 
@@ -1216,7 +1440,191 @@ export default function ClassroomScreen() {
     void openConversation(member);
   }
 
+  async function startChatCall(video: boolean) {
+    const currentUserId = Number(user?.id || 0);
+    const recipientId = Number(chatRecipient?.id || 0);
+
+    // Group conversations still use the existing direct Jitsi room.
+    if (!recipientId && selectedGroupConversation?.id) {
+      const groupRoom = `Classora-Group-${selectedGroupConversation.id}`;
+      const groupUrl = video
+        ? `https://meet.jit.si/${groupRoom}`
+        : `https://meet.jit.si/${groupRoom}#config.startWithVideoMuted=true&config.startAudioOnly=true`;
+      try {
+        await Linking.openURL(groupUrl);
+      } catch (error) {
+        Alert.alert("Unable to start call", "Your browser could not open the meeting.");
+      }
+      return;
+    }
+
+    if (!currentUserId || !recipientId) {
+      Alert.alert("Call unavailable", "Open a private conversation before starting a one-to-one call.");
+      return;
+    }
+
+    if (outgoingCall) {
+      Alert.alert("Call already in progress", "You already have an outgoing call. Cancel it or wait for the recipient to answer.");
+      return;
+    }
+
+    let callId = "";
+    outgoingCallCancelled.current = false;
+
+    try {
+      const headers = await getHeaders();
+      const response = await fetch(`${API_URL}/calls`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          recipient_id: recipientId,
+          call_type: video ? "video" : "audio",
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        if (response.status === 409) {
+          throw new Error(
+            "There is already a pending call to this person. They must answer or decline the existing invitation before another call can be sent."
+          );
+        }
+        throw new Error(data.message || "Unable to send the call invitation.");
+      }
+
+      callId = String(data.call?.id || "");
+      const roomId = String(data.call?.room_id || "");
+      if (!callId || !roomId) {
+        throw new Error("The server did not return the call ID and meeting room.");
+      }
+
+      setOutgoingCall({
+        id: callId,
+        roomId,
+        callType: video ? "video" : "audio",
+        recipientName: chatRecipient?.name || "your contact",
+        status: "Calling",
+      });
+
+      const startedAt = Date.now();
+      while (Date.now() - startedAt < 65000 && !outgoingCallCancelled.current) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        if (outgoingCallCancelled.current) break;
+
+        const statusHeaders = await getHeaders();
+        const statusResponse = await fetch(`${API_URL}/calls/${callId}/status`, {
+          headers: statusHeaders,
+        });
+        const statusData = await statusResponse.json().catch(() => ({}));
+
+        if (!statusResponse.ok) {
+          throw new Error(statusData.message || "Unable to check call status.");
+        }
+
+        const status = statusData.call?.status;
+
+        if (status === "accepted") {
+          setOutgoingCall((current: any) =>
+            current?.id === callId ? { ...current, status: "Accepted — opening meeting..." } : current
+          );
+
+          const callUrl = video
+            ? `https://meet.jit.si/${roomId}`
+            : `https://meet.jit.si/${roomId}#config.startWithVideoMuted=true&config.startAudioOnly=true`;
+
+          // meet.jit.si may require the caller to sign in as the room moderator.
+          await Linking.openURL(callUrl);
+          setOutgoingCall((current: any) =>
+            current?.id === callId ? { ...current, status: "Meeting opened" } : current
+          );
+          return;
+        }
+
+        if (status === "declined") {
+          setOutgoingCall(null);
+          Alert.alert("Call declined", `${chatRecipient?.name || "The recipient"} declined your call.`);
+          return;
+        }
+
+        if (status === "missed" || status === "ended") {
+          setOutgoingCall(null);
+          Alert.alert("Call not answered", "The call invitation is no longer active.");
+          return;
+        }
+      }
+
+      if (outgoingCallCancelled.current) return;
+
+      // Expire the server invitation so it does not block the next call.
+      try {
+        const cancelHeaders = await getHeaders();
+        await fetch(`${API_URL}/calls/${callId}/end`, {
+          method: "POST",
+          headers: cancelHeaders,
+        });
+      } catch {}
+
+      setOutgoingCall(null);
+      Alert.alert("No answer", "The recipient did not answer. You can try calling again.");
+    } catch (error) {
+      setOutgoingCall(null);
+      Alert.alert("Call error", error instanceof Error ? error.message : "Unable to start the call.");
+      console.error("Call error:", error);
+    }
+  }
+
+  async function cancelOutgoingCall() {
+    if (!outgoingCall?.id) return;
+    const callId = String(outgoingCall.id);
+    outgoingCallCancelled.current = true;
+
+    try {
+      const headers = await getHeaders();
+      await fetch(`${API_URL}/calls/${callId}/end`, {
+        method: "POST",
+        headers,
+      });
+    } catch (error) {
+      console.error("Unable to cancel outgoing call:", error);
+    } finally {
+      setOutgoingCall(null);
+    }
+  }
+
+  async function respondToIncomingCall(accept: boolean) {
+    if (!incomingCall || incomingCallBusy) return;
+    const call = incomingCall;
+    const callId = String(call.call_id);
+    setIncomingCallBusy(true);
+    try {
+      const headers = await getHeaders();
+      const response = await fetch(`${API_URL}/calls/${callId}/${accept ? "accept" : "decline"}`, {
+        method: "POST", headers,
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.message || `Unable to ${accept ? "accept" : "decline"} this call.`);
+      setIncomingCall(null);
+      if (accept) {
+        const roomId = String(data.call?.room_id || call.room_id || "");
+        if (!roomId) throw new Error("The call room was not provided by the server.");
+        const callUrl = call.call_type === "audio"
+          ? `https://meet.jit.si/${roomId}#config.startWithVideoMuted=true&config.startAudioOnly=true`
+          : `https://meet.jit.si/${roomId}`;
+        await Linking.openURL(callUrl);
+      }
+    } catch (error) {
+      Alert.alert("Call response failed", error instanceof Error ? error.message : "Please try again.");
+      console.error("Incoming call response error:", error);
+    } finally {
+      setIncomingCallBusy(false);
+    }
+  }
+
   async function sendPrivateMessage() {
+    if (selectedGroupConversation) {
+      await sendGroupMessage();
+      return;
+    }
     const recipientId = chatRecipient?.id;
     const messageText = messageDraft.trim();
 
@@ -1260,19 +1668,15 @@ export default function ClassroomScreen() {
     setSelectedMaterial(null);
   }
 
-  function logout() {
-    Alert.alert("Log Out", "Are you sure you want to log out?", [
-      { text: "Cancel", style: "cancel" },
-      {
-        text: "Log Out",
-        style: "destructive",
-        onPress: async () => {
-          await AsyncStorage.removeItem("auth_token");
-          await AsyncStorage.removeItem("user");
-          router.replace("/login");
-        },
-      },
-    ]);
+  async function logout() {
+    try {
+      await AsyncStorage.multiRemove(["auth_token", "user"]);
+      setProfileOpen(false);
+      router.replace("/login");
+    } catch (error) {
+      console.error("Logout failed:", error);
+      Alert.alert("Logout failed", "Unable to end your session. Please try again.");
+    }
   }
 
   // Calendar helpers
@@ -1483,97 +1887,20 @@ export default function ClassroomScreen() {
 
             <View style={styles.sidebarDivider} />
 
-            {/* PEOPLE */}
+            {/* PEOPLE: open the dedicated center page; room members stay there. */}
             <Pressable
-              style={styles.accordionHeader}
+              style={[
+                styles.accordionHeader,
+                activePanel === "people" && styles.subjectSideItemActive,
+              ]}
               onPress={() => {
-                setPeopleExpanded(!peopleExpanded);
                 setActivePanel("people");
+                setSelectedMenuId(null);
               }}
             >
               <Feather name="users" size={19} color="#6D28D9" />
               <Text style={styles.accordionTitle}>People</Text>
-              <Feather
-                name={peopleExpanded ? "chevron-up" : "chevron-down"}
-                size={16}
-                color="#898397"
-              />
             </Pressable>
-
-            {peopleExpanded && (
-              <View style={styles.accordionContent}>
-                {displayClasses.map((item) => (
-                  <Pressable
-                    key={item.id}
-                    style={[
-                      styles.subjectSideItem,
-                      selectedSubjectId === item.id &&
-                        activePanel === "people" &&
-                        styles.subjectSideItemActive,
-                    ]}
-                    onPress={() => selectSubject(item, "people")}
-                  >
-                    <Feather name="book" size={15} color="#7C3AED" />
-                    <Text style={styles.subjectSideText} numberOfLines={1}>
-                      {item.class_name}
-                    </Text>
-                  </Pressable>
-                ))}
-
-                {selectedSubject && activePanel === "people" && (
-                  <View style={styles.memberList}>
-                    <Text style={styles.subheading}>
-                      {selectedSubject.class_name} members
-                    </Text>
-
-                    {sidebarLoading ? (
-                      <ActivityIndicator color="#6D28D9" />
-                    ) : members.length === 0 ? (
-                      <Text style={styles.sidebarHint}>No members found.</Text>
-                    ) : (
-                      members.map((member) => (
-                        <View key={member.id} style={styles.personRow}>
-                          <View style={styles.smallAvatar}>
-                            <Text style={styles.smallAvatarText}>
-                              {(member.name || member.email || "U")
-                                .charAt(0)
-                                .toUpperCase()}
-                            </Text>
-                          </View>
-
-                          <View style={styles.personDetails}>
-                            <Text style={styles.personName}>
-                              {member.name || "Class member"}
-                            </Text>
-                            <Text style={styles.creatorLabel}>
-                              {Number(member.id) ===
-                              Number(selectedSubject.user_id)
-                                ? "Instructor"
-                                : Number(member.id) === Number(user?.id)
-                                  ? "You · Student"
-                                  : "Student"}
-                            </Text>
-                          </View>
-
-                          {member.id !== user?.id && (
-                            <Pressable
-                              style={styles.messageIconButton}
-                              onPress={() => openPrivateChat(member)}
-                            >
-                              <Feather
-                                name="message-circle"
-                                size={17}
-                                color="#6D28D9"
-                              />
-                            </Pressable>
-                          )}
-                        </View>
-                      ))
-                    )}
-                  </View>
-                )}
-              </View>
-            )}
 
             <View style={styles.sidebarDivider} />
 
@@ -1636,6 +1963,7 @@ export default function ClassroomScreen() {
                   setGradingActivity(null);
                   setSelectedGradingSubmission(null);
                   setActivePanel("grading");
+                  setSelectedMenuId(null);
                 }}
               >
                 <Feather name="check-square" size={19} color="#6D28D9" />
@@ -2146,9 +2474,7 @@ export default function ClassroomScreen() {
                 <View style={styles.inboxHeadingRow}>
                   <View style={{ flex: 1 }}>
                     <Text style={styles.pageTitle}>Notifications</Text>
-                    <Text style={styles.subjectSubtitle}>
-                      Updates from all your classrooms.
-                    </Text>
+
                   </View>
                   {notificationCount > 0 && (
                     <Pressable style={styles.markReadButton} onPress={markAllNotificationsRead}>
@@ -2175,10 +2501,7 @@ export default function ClassroomScreen() {
                   <View style={styles.emptyFiles}>
                     <Feather name="bell" size={34} color="#7C3AED" />
                     <Text style={styles.emptyTitle}>You're all caught up!</Text>
-                    <Text style={styles.emptyDescription}>New announcements, activities, files, and grades will appear here.</Text>
-                    <Pressable style={styles.markReadButton} onPress={() => void loadNotifications()}>
-                      <Text style={styles.markReadText}>Refresh</Text>
-                    </Pressable>
+
                   </View>
                 ) : (
                   <>
@@ -2228,17 +2551,38 @@ export default function ClassroomScreen() {
                 <View style={styles.inboxHeadingRow}>
                   <View style={{ flex: 1 }}>
                     <Text style={styles.pageTitle}>Messages</Text>
-                    <Text style={styles.subjectSubtitle}>
-                      Private conversations with your classroom members.
-                    </Text>
+
                   </View>
-                  <Pressable style={styles.refreshInboxButton} onPress={() => void loadConversations()}>
-                    <Feather name="refresh-cw" size={15} color="#6D28D9" />
-                    <Text style={styles.markReadText}>Refresh</Text>
+                  <Pressable style={styles.newGroupChatButton} onPress={() => void openCreateGroupChat()}>
+                    <Feather name="users" size={15} color="#FFFFFF" />
+                    <Text style={styles.newGroupChatButtonText}>New group chat</Text>
                   </Pressable>
                 </View>
 
-                {conversations.length === 0 ? (
+                {groupConversations.map((group) => (
+                  <Pressable
+                    key={`group-${group.id}`}
+                    style={styles.conversationRow}
+                    onPress={() => void openGroupConversation(group)}
+                  >
+                    <View style={[styles.smallAvatar, { backgroundColor: "#F0E9FF" }]}>
+                      <Feather name="users" size={17} color="#6D28D9" />
+                    </View>
+                    <View style={styles.conversationDetails}>
+                      <Text style={styles.conversationName}>{group.name}</Text>
+                      <Text style={styles.conversationPreview} numberOfLines={1}>
+                        {group.latest_message?.body || `${group.members?.length || 0} members`}
+                      </Text>
+                    </View>
+                    <View style={styles.conversationMeta}>
+                      <Text style={styles.conversationTime}>
+                        {group.latest_message?.created_at ? new Date(group.latest_message.created_at).toLocaleDateString() : ""}
+                      </Text>
+                    </View>
+                  </Pressable>
+                ))}
+
+                {conversations.length === 0 && groupConversations.length === 0 ? (
                   <View style={styles.emptyFiles}>
                     <Feather name="message-circle" size={34} color="#7C3AED" />
                     <Text style={styles.emptyTitle}>No conversations yet</Text>
@@ -2471,21 +2815,36 @@ export default function ClassroomScreen() {
               </>
             )}
 
-            {/* PEOPLE */}
+            {/* PEOPLE: choose a room here; only its members are shown below. */}
             {activePanel === "people" && selectedSubject && (
               <View style={styles.contentPanel}>
                 <Text style={styles.pageTitle}>People</Text>
+
+                <View style={{ marginTop: 16, marginBottom: 18 }}>
+                  <Text style={styles.subheading}>Your rooms</Text>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10, marginTop: 10 }}>
+                    {displayClasses.map((room) => (
+                      <Pressable
+                        key={`people-room-${room.id}`}
+                        onPress={() => selectSubject(room, "people")}
+                        style={[
+                          styles.subjectSideItem,
+                          { minWidth: 150, maxWidth: 260, paddingHorizontal: 14, paddingVertical: 11 },
+                          selectedSubjectId === room.id && styles.subjectSideItemActive,
+                        ]}
+                      >
+                        <Feather name="book" size={15} color="#7C3AED" />
+                        <Text style={styles.subjectSideText} numberOfLines={1}>
+                          {room.class_name}
+                        </Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                </View>
+
                 <Text style={styles.subjectSubtitle}>
                   Members of {selectedSubject.class_name}
                 </Text>
-
-                <View style={styles.peopleRoleInfo}>
-                  <Feather name="info" size={17} color="#6D28D9" />
-                  <Text style={styles.peopleRoleText}>
-                    The classroom creator is the Instructor. Members who join
-                    using the class code are Students.
-                  </Text>
-                </View>
 
                 {members.length === 0 ? (
                   <Text style={styles.sidebarHint}>No members found.</Text>
@@ -2587,7 +2946,7 @@ export default function ClassroomScreen() {
               router.push("/create-room");
             }}
           >
-            <Text style={styles.quickActionText}>＋ Create a class</Text>
+            <Text style={styles.quickActionText}>＋ Create room</Text>
           </Pressable>
 
           <View style={styles.menuDivider} />
@@ -2599,7 +2958,7 @@ export default function ClassroomScreen() {
               router.push("/join-room");
             }}
           >
-            <Text style={styles.quickActionText}>↗ Join a class</Text>
+            <Text style={styles.quickActionText}>↗ Join room</Text>
           </Pressable>
         </View>
       )}
@@ -2615,24 +2974,44 @@ export default function ClassroomScreen() {
 
       {/* PRIVATE MESSAGE MODAL */}
       <Modal
-        visible={!!chatRecipient}
+        visible={!!chatRecipient || !!selectedGroupConversation}
         transparent
         animationType="fade"
-        onRequestClose={() => setChatRecipient(null)}
+        onRequestClose={() => { setChatRecipient(null); setSelectedGroupConversation(null); }}
       >
         <View style={styles.modalBackdrop}>
           <View style={styles.chatModal}>
             <View style={styles.modalHeader}>
-              <View>
-                <Text style={styles.modalTitle}>Private message</Text>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.modalTitle}>{selectedGroupConversation ? selectedGroupConversation.name : "Private message"}</Text>
                 <Text style={styles.modalSubtitle}>
-                  {chatRecipient?.name || chatRecipient?.email}
+                  {selectedGroupConversation
+                    ? `${selectedGroupConversation.members?.length || 0} members`
+                    : chatRecipient?.name || chatRecipient?.email}
                 </Text>
               </View>
 
-              <Pressable onPress={() => setChatRecipient(null)}>
-                <Text style={styles.closeButton}>×</Text>
-              </Pressable>
+              <View style={styles.chatCallActions}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Start audio call"
+                  style={styles.chatCallButton}
+                  onPress={() => void startChatCall(false)}
+                >
+                  <Feather name="phone" size={17} color="#6D28D9" />
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Start video call"
+                  style={styles.chatCallButton}
+                  onPress={() => void startChatCall(true)}
+                >
+                  <Feather name="video" size={18} color="#6D28D9" />
+                </Pressable>
+                <Pressable onPress={() => { setChatRecipient(null); setSelectedGroupConversation(null); }}>
+                  <Text style={styles.closeButton}>×</Text>
+                </Pressable>
+              </View>
             </View>
 
             <ScrollView
@@ -2643,7 +3022,7 @@ export default function ClassroomScreen() {
                 <ActivityIndicator color="#6D28D9" style={{ marginTop: 24 }} />
               ) : activeChatMessages.length === 0 ? (
                 <Text style={styles.chatEmpty}>
-                  Start a private conversation.
+                  {selectedGroupConversation ? "Start the group conversation." : "Start a private conversation."}
                 </Text>
               ) : (
                 activeChatMessages.map((message) => (
@@ -2695,6 +3074,71 @@ export default function ClassroomScreen() {
               </Pressable>
             </View>
 
+          </View>
+        </View>
+      </Modal>
+
+      {/* CREATE GROUP CHAT MODAL */}
+      <Modal
+        visible={groupCreateModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setGroupCreateModalVisible(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.groupCreateModal}>
+            <View style={styles.modalHeader}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.modalTitle}>New group chat</Text>
+                <Text style={styles.modalSubtitle}>Choose people from your classrooms.</Text>
+              </View>
+              <Pressable onPress={() => setGroupCreateModalVisible(false)}>
+                <Text style={styles.closeButton}>×</Text>
+              </Pressable>
+            </View>
+            <TextInput
+              value={newGroupName}
+              onChangeText={setNewGroupName}
+              placeholder="Group name"
+              placeholderTextColor="#9A93A6"
+              style={styles.formInput}
+              maxLength={100}
+            />
+            <Text style={styles.groupSelectLabel}>Add members</Text>
+            <ScrollView style={styles.groupContactsList}>
+              {groupContacts.map((contact) => {
+                const contactId = Number(contact.id);
+                const selected = selectedGroupContactIds.includes(contactId);
+                return (
+                  <Pressable
+                    key={contactId}
+                    style={styles.groupContactRow}
+                    onPress={() => toggleGroupContact(contactId)}
+                  >
+                    <View style={styles.smallAvatar}>
+                      <Text style={styles.smallAvatarText}>
+                        {(contact.name || contact.email || "U").charAt(0).toUpperCase()}
+                      </Text>
+                    </View>
+                    <Text style={styles.conversationName}>{contact.name || contact.email}</Text>
+                    <Feather name={selected ? "check-circle" : "circle"} size={20} color={selected ? "#6D28D9" : "#A8A1B2"} />
+                  </Pressable>
+                );
+              })}
+              {groupContacts.length === 0 && <Text style={styles.emptyDescription}>No classroom members are available to add.</Text>}
+            </ScrollView>
+            <View style={styles.groupCreateFooter}>
+              <Pressable style={styles.postCancelButton} onPress={() => setGroupCreateModalVisible(false)}>
+                <Text style={styles.postCancelText}>Cancel</Text>
+              </Pressable>
+              <Pressable
+                style={[styles.sendMessageButton, selectedGroupContactIds.length === 0 && { opacity: 0.5 }]}
+                disabled={selectedGroupContactIds.length === 0}
+                onPress={() => void createGroupChat()}
+              >
+                <Text style={styles.sendMessageText}>Create group</Text>
+              </Pressable>
+            </View>
           </View>
         </View>
       </Modal>
@@ -2985,6 +3429,63 @@ export default function ClassroomScreen() {
             >
               <Text style={styles.modalDoneText}>Close</Text>
             </Pressable>
+          </View>
+        </View>
+      </Modal>
+
+      <Modal
+        visible={!!outgoingCall}
+        transparent
+        animationType="fade"
+        onRequestClose={() => void cancelOutgoingCall()}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={{ width: "92%", maxWidth: 430, backgroundColor: "#FFFFFF", borderRadius: 20, padding: 24, alignItems: "center", gap: 14, elevation: 12 }}>
+            <View style={{ width: 66, height: 66, borderRadius: 33, backgroundColor: "#F1EAFE", alignItems: "center", justifyContent: "center" }}>
+              <Feather name={outgoingCall?.callType === "video" ? "video" : "phone-call"} size={30} color="#6D28D9" />
+            </View>
+            <Text style={{ color: "#302342", fontSize: 21, fontWeight: "800", textAlign: "center" }}>
+              {outgoingCall?.callType === "video" ? "Video call" : "Audio call"}
+            </Text>
+            <Text style={{ color: "#6B6475", fontSize: 15, textAlign: "center" }}>
+              {outgoingCall?.status === "Calling"
+                ? `Calling ${outgoingCall?.recipientName}…`
+                : outgoingCall?.status}
+            </Text>
+            <Text style={{ color: "#898397", fontSize: 12, textAlign: "center", lineHeight: 18 }}>
+              Waiting for the other person to accept. Keep Classora open.
+            </Text>
+            <Pressable
+              onPress={() => void cancelOutgoingCall()}
+              style={{ width: "100%", minHeight: 48, borderRadius: 12, backgroundColor: "#DC2626", alignItems: "center", justifyContent: "center", marginTop: 8 }}
+            >
+              <Text style={{ color: "#FFFFFF", fontSize: 15, fontWeight: "700" }}>Cancel call</Text>
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
+
+      <Modal
+        visible={!!incomingCall}
+        transparent
+        animationType="fade"
+        onRequestClose={() => void respondToIncomingCall(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={{ width: "92%", maxWidth: 430, backgroundColor: "#FFFFFF", borderRadius: 20, padding: 24, alignItems: "center", gap: 14, elevation: 12 }}>
+            <View style={{ width: 66, height: 66, borderRadius: 33, backgroundColor: "#F1EAFE", alignItems: "center", justifyContent: "center" }}>
+              <Feather name={incomingCall?.call_type === "video" ? "video" : "phone-call"} size={30} color="#6D28D9" />
+            </View>
+            <Text style={{ color: "#302342", fontSize: 21, fontWeight: "800", textAlign: "center" }}>Incoming {incomingCall?.call_type === "video" ? "video" : "audio"} call</Text>
+            <Text style={{ color: "#6B6475", fontSize: 15, textAlign: "center" }}>{incomingCall?.caller_name || "Someone"} is calling you.</Text>
+            <View style={{ flexDirection: "row", width: "100%", gap: 12, marginTop: 10 }}>
+              <Pressable disabled={incomingCallBusy} onPress={() => void respondToIncomingCall(false)} style={{ flex: 1, minHeight: 48, borderRadius: 12, backgroundColor: "#FEE2E2", alignItems: "center", justifyContent: "center", opacity: incomingCallBusy ? 0.6 : 1 }}>
+                <Text style={{ color: "#B91C1C", fontSize: 15, fontWeight: "700" }}>{incomingCallBusy ? "Please wait..." : "Decline"}</Text>
+              </Pressable>
+              <Pressable disabled={incomingCallBusy} onPress={() => void respondToIncomingCall(true)} style={{ flex: 1, minHeight: 48, borderRadius: 12, backgroundColor: "#16A34A", alignItems: "center", justifyContent: "center", opacity: incomingCallBusy ? 0.6 : 1 }}>
+                <Text style={{ color: "#FFFFFF", fontSize: 15, fontWeight: "700" }}>{incomingCallBusy ? "Please wait..." : "Accept"}</Text>
+              </Pressable>
+            </View>
           </View>
         </View>
       </Modal>
@@ -4330,6 +4831,51 @@ const styles = StyleSheet.create({
     paddingBottom: 14,
     borderBottomWidth: 1,
     borderBottomColor: "#EEEAF5",
+  },
+
+  newGroupChatButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+    backgroundColor: "#6D28D9",
+    borderRadius: 10,
+    paddingHorizontal: 13,
+    paddingVertical: 10,
+  },
+  newGroupChatButtonText: { color: "#FFFFFF", fontSize: 12, fontWeight: "700" },
+  groupCreateModal: {
+    width: "100%",
+    maxWidth: 520,
+    maxHeight: "85%",
+    backgroundColor: "#FFFFFF",
+    borderRadius: 18,
+    padding: 20,
+    gap: 14,
+  },
+  groupSelectLabel: { color: "#302342", fontSize: 13, fontWeight: "700" },
+  groupContactsList: { maxHeight: 300 },
+  groupContactRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: "#F0EDF4",
+  },
+  groupCreateFooter: { flexDirection: "row", justifyContent: "flex-end", gap: 10, paddingTop: 8 },
+
+  chatCallActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  chatCallButton: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: "#F3EEFF",
+    alignItems: "center",
+    justifyContent: "center",
   },
 
   modalTitle: { color: "#302342", fontSize: 17, fontWeight: "700" },

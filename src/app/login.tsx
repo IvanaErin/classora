@@ -19,6 +19,11 @@ import {
 
 import { COLORS } from "../constants/colors";
 
+// Local development uses localhost.
+// Vercel will use the Railway URL through EXPO_PUBLIC_API_URL.
+const API_BASE_URL =
+  process.env.EXPO_PUBLIC_API_URL || "http://127.0.0.1:8000/api";
+
 export default function LoginScreen() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -33,19 +38,15 @@ export default function LoginScreen() {
   // =========================
 
   const handleLogin = async () => {
-    // Prevent multiple login requests
     if (isLoading) return;
 
-    // Clear previous errors
     setErrorMessage("");
 
-    // Validate empty fields
     if (!email.trim() || !password) {
       setErrorMessage("Please enter your email and password.");
       return;
     }
 
-    // Basic email format validation
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
     if (!emailRegex.test(email.trim())) {
@@ -56,83 +57,103 @@ export default function LoginScreen() {
     try {
       setIsLoading(true);
 
-      console.log("LOGIN CLICKED");
-      console.log("Sending login request...");
+      const response = await fetch(`${API_BASE_URL}/login`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({
+          email: email.trim(),
+          password,
+        }),
+      });
 
-      const response = await fetch(
-        "http://127.0.0.1:8000/api/login",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json",
-          },
-          body: JSON.stringify({
-            email: email.trim(),
-            password: password,
-          }),
-        }
-      );
-
-      // Read server response
       const data = await response.json();
 
       console.log("LOGIN STATUS:", response.status);
       console.log("LOGIN RESPONSE:", data);
 
-      // =========================
-      // LOGIN FAILED
-      // =========================
-
       if (!response.ok) {
         if (response.status === 401) {
-          setErrorMessage(
-            "Wrong email or password. Please try again."
-          );
+          setErrorMessage("Wrong email or password. Please try again.");
         } else {
           setErrorMessage(
             data.message || "Unable to log in. Please try again."
           );
         }
-
         return;
       }
 
-      // =========================
-      // LOGIN SUCCESSFUL
-      // =========================
+      // Supports both { token, user } and { data: { token, user } }.
+      const authData = data.data ?? data;
+      const token = authData.token;
+      const user = authData.user;
 
-      if (!data.token || !data.user) {
+      if (!token || !user) {
         setErrorMessage(
           "Login response is incomplete. Please contact support."
         );
         return;
       }
 
-      console.log("LOGIN SUCCESSFUL");
+      await AsyncStorage.setItem("auth_token", String(token));
+      await AsyncStorage.setItem("user", JSON.stringify(user));
 
-      // Save authentication token
-      await AsyncStorage.setItem(
-        "auth_token",
-        data.token
-      );
+      // Find classrooms this account has already joined or created.
+      try {
+        const classroomsResponse = await fetch(
+          `${API_BASE_URL}/classrooms`,
+          {
+            method: "GET",
+            headers: {
+              Accept: "application/json",
+              Authorization: `Bearer ${token}`,
+            },
+          }
+        );
 
-      // Save user information
-      await AsyncStorage.setItem(
-        "user",
-        JSON.stringify(data.user)
-      );
+        const classroomsData = await classroomsResponse.json();
 
-      // Navigate to Dashboard
+        console.log("CLASSROOMS STATUS:", classroomsResponse.status);
+        console.log("CLASSROOMS RESPONSE:", classroomsData);
+
+        if (classroomsResponse.ok) {
+          const classrooms =
+            classroomsData.data?.data ??
+            classroomsData.data?.classrooms ??
+            classroomsData.classrooms ??
+            classroomsData.data ??
+            [];
+
+          if (Array.isArray(classrooms) && classrooms.length > 0) {
+            const firstClassroom = classrooms[0];
+
+            const classroomId =
+              firstClassroom.id ??
+              firstClassroom.classroom_id ??
+              firstClassroom.classroom?.id;
+
+            if (classroomId !== undefined && classroomId !== null) {
+              router.replace(`/classroom/${classroomId}`);
+              return;
+            }
+          }
+        } else {
+          console.warn("Classroom lookup failed:", classroomsData);
+        }
+      } catch (classroomError) {
+        console.error("CLASSROOM LOOKUP ERROR:", classroomError);
+      }
+
+      // No classroom found (or the lookup was unavailable).
       router.replace("/dashboard");
-
     } catch (error) {
       console.error("LOGIN ERROR:", error);
 
       setErrorMessage(
         "Unable to connect to the Classora server. Please try again."
       );
-
     } finally {
       setIsLoading(false);
     }
@@ -168,8 +189,7 @@ export default function LoginScreen() {
             isDesktop ? styles.desktopPage : styles.mobilePage,
           ]}
         >
-
-          {/* ================= LEFT SIDE ================= */}
+          {/* LEFT SIDE */}
 
           <View
             style={[
@@ -178,24 +198,15 @@ export default function LoginScreen() {
             ]}
           >
             <View style={styles.brandContent}>
-
-              {/* LOGO */}
-
               <View style={styles.logoCircle}>
                 <Text style={styles.logoText}>C</Text>
               </View>
 
-              {/* CLASSORA */}
-
-              <Text style={styles.brandName}>
-                Classora
-              </Text>
+              <Text style={styles.brandName}>Classora</Text>
 
               <Text style={styles.brandSubtitle}>
                 Learn together. Study smarter.
               </Text>
-
-              {/* IMAGE */}
 
               <View style={styles.imageContainer}>
                 <Image
@@ -204,11 +215,10 @@ export default function LoginScreen() {
                   resizeMode="contain"
                 />
               </View>
-
             </View>
           </View>
 
-          {/* ================= RIGHT SIDE ================= */}
+          {/* RIGHT SIDE */}
 
           <View
             style={[
@@ -217,12 +227,7 @@ export default function LoginScreen() {
             ]}
           >
             <View style={styles.loginCard}>
-
-              {/* TITLE */}
-
-              <Text style={styles.cardTitle}>
-                Welcome back
-              </Text>
+              <Text style={styles.cardTitle}>Welcome back</Text>
 
               <Text style={styles.cardSubtitle}>
                 Log in to continue to your classes.
@@ -230,9 +235,7 @@ export default function LoginScreen() {
 
               {/* EMAIL */}
 
-              <Text style={styles.label}>
-                Email
-              </Text>
+              <Text style={styles.label}>Email</Text>
 
               <TextInput
                 style={[
@@ -251,9 +254,7 @@ export default function LoginScreen() {
 
               {/* PASSWORD */}
 
-              <Text style={styles.label}>
-                Password
-              </Text>
+              <Text style={styles.label}>Password</Text>
 
               <TextInput
                 style={[
@@ -316,6 +317,7 @@ export default function LoginScreen() {
                       color={COLORS.white}
                       size="small"
                     />
+
                     <Text style={styles.loginButtonText}>
                       Logging in...
                     </Text>
@@ -332,9 +334,7 @@ export default function LoginScreen() {
               <View style={styles.orContainer}>
                 <View style={styles.orLine} />
 
-                <Text style={styles.orText}>
-                  OR
-                </Text>
+                <Text style={styles.orText}>OR</Text>
 
                 <View style={styles.orLine} />
               </View>
@@ -351,15 +351,11 @@ export default function LoginScreen() {
                   Create new account
                 </Text>
               </TouchableOpacity>
-
             </View>
 
             {/* FOOTER */}
 
-            <Text style={styles.footer}>
-              © 2026 Classora
-            </Text>
-
+            <Text style={styles.footer}>© 2026 Classora</Text>
           </View>
         </View>
       </KeyboardAvoidingView>
