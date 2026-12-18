@@ -3,18 +3,18 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { router } from "expo-router";
 import { useState } from "react";
 import {
-    Alert,
-    KeyboardAvoidingView,
-    Modal,
-    Platform,
-    SafeAreaView,
-    ScrollView,
-    StyleSheet,
-    Text,
-    TextInput,
-    TouchableOpacity,
-    View,
-    useWindowDimensions,
+  Alert,
+  KeyboardAvoidingView,
+  Modal,
+  Platform,
+  SafeAreaView,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
+  useWindowDimensions,
 } from "react-native";
 
 const COLORS = {
@@ -25,7 +25,8 @@ const COLORS = {
   white: "#FFFFFF",
 };
 
-const API_URL = "http://127.0.0.1:8000/api";
+const API_URL =
+  process.env.EXPO_PUBLIC_API_URL || "http://127.0.0.1:8000/api";
 
 export default function CreateRoomScreen() {
   const { width } = useWindowDimensions();
