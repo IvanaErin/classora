@@ -50,6 +50,8 @@ type Material = {
   file_name?: string;
   mime_type?: string;
   file_size?: number;
+  download_url?: string | null;
+  file_url?: string | null;
   created_at?: string;
 };
 
@@ -966,30 +968,69 @@ export default function ClassroomScreen() {
     }
   }
 
+  async function openProtectedFile(downloadUrl: string, fileName: string) {
+    if (!downloadUrl) throw new Error("The server did not provide a file download link.");
+    const absoluteUrl = /^https?:\/\//i.test(downloadUrl)
+      ? downloadUrl
+      : `${API_URL.replace(/\/api\/?$/, "")}${downloadUrl.startsWith("/") ? downloadUrl : `/${downloadUrl}`}`;
+
+    if (Platform.OS === "web") {
+      // Open a tab synchronously from the click handler so popup blockers do not
+      // discard it while the authenticated file request is in progress.
+      const previewWindow = window.open("about:blank", "_blank");
+      try {
+        const headers = await getHeaders();
+        const response = await fetch(absoluteUrl, { headers });
+        if (!response.ok) throw new Error(`File request failed (HTTP ${response.status}).`);
+        const blob = await response.blob();
+        const objectUrl = URL.createObjectURL(blob);
+        if (previewWindow) {
+          previewWindow.location.href = objectUrl;
+          window.setTimeout(() => URL.revokeObjectURL(objectUrl), 120000);
+        } else {
+          const link = document.createElement("a");
+          link.href = objectUrl;
+          link.download = fileName || "download";
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          window.setTimeout(() => URL.revokeObjectURL(objectUrl), 120000);
+        }
+      } catch (error) {
+        previewWindow?.close();
+        throw error;
+      }
+      return;
+    }
+
+    await Linking.openURL(absoluteUrl);
+  }
+
+  async function openMaterialFile(material: Material) {
+    const downloadUrl = material.download_url || material.file_url ||
+      `${API_URL}/classrooms/${material.classroom_id || selectedSubjectId}/materials/${material.id}/download`;
+    try {
+      await openProtectedFile(downloadUrl, material.original_name);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Please try again.";
+      if (Platform.OS === "web") window.alert(`Unable to open ${material.original_name}: ${message}`);
+      else Alert.alert("Unable to open file", message);
+    }
+  }
+
   async function openActivityAttachment(activity: DashboardActivity) {
-    // The Laravel activities endpoint returns attachment_download_url.
     const downloadUrl = activity.attachment_download_url || activity.attachment_url;
     if (!downloadUrl) {
-      Alert.alert("File unavailable", "The server did not return a download link for this activity file.");
+      if (Platform.OS === "web") window.alert("The server did not return a download link for this activity file.");
+      else Alert.alert("File unavailable", "The server did not return a download link for this activity file.");
       return;
     }
     try {
-      const headers = await getHeaders();
-      const response = await fetch(downloadUrl, { headers });
-      if (!response.ok) {
-        throw new Error(`The file could not be downloaded (HTTP ${response.status}).`);
-      }
-      if (Platform.OS === "web") {
-        const blob = await response.blob();
-        const objectUrl = URL.createObjectURL(blob);
-        await Linking.openURL(objectUrl);
-        // Keep the temporary URL alive briefly so the browser can open it.
-        setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
-      } else {
-        Alert.alert("File received", "The file was retrieved. Add the native file-saving/sharing flow to open it on this device.");
-      }
+      await openProtectedFile(downloadUrl, activity.attachment_original_name || "activity-attachment");
     } catch (err) {
-      Alert.alert("Unable to open file", err instanceof Error ? err.message : "Please try again or contact your instructor.");
+      const message = err instanceof Error ? err.message : "Please try again or contact your instructor.";
+      if (Platform.OS === "web") window.alert(`Unable to open file: ${message}`);
+      else Alert.alert("Unable to open file", message);
     }
   }
 
@@ -1405,23 +1446,16 @@ export default function ClassroomScreen() {
 
   async function openGradingSubmissionFile(submission: ActivitySubmission) {
     if (!submission.download_url) {
-      Alert.alert("File unavailable", "The server did not return a download link.");
+      if (Platform.OS === "web") window.alert("The server did not return a download link.");
+      else Alert.alert("File unavailable", "The server did not return a download link.");
       return;
     }
     try {
-      const headers = await getHeaders();
-      const response = await fetch(submission.download_url, { headers });
-      if (!response.ok) throw new Error("Unable to download the submitted file.");
-      if (Platform.OS === "web") {
-        const blob = await response.blob();
-        const objectUrl = URL.createObjectURL(blob);
-        await Linking.openURL(objectUrl);
-        setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
-      } else {
-        Alert.alert("File retrieved", "The submission was retrieved. A native file-sharing flow can be added for mobile devices.");
-      }
+      await openProtectedFile(submission.download_url, submission.original_name || "student-submission");
     } catch (error) {
-      Alert.alert("Unable to open file", error instanceof Error ? error.message : "Please try again.");
+      const message = error instanceof Error ? error.message : "Please try again.";
+      if (Platform.OS === "web") window.alert(`Unable to open file: ${message}`);
+      else Alert.alert("Unable to open file", message);
     }
   }
 
@@ -3155,6 +3189,14 @@ export default function ClassroomScreen() {
                               </Text>
                             </View>
                           </View>
+
+                          <Pressable
+                            style={[styles.activityFilePicker, { marginTop: 12, marginBottom: 12 }]}
+                            onPress={() => openMaterialFile(material)}
+                          >
+                            <Feather name="external-link" size={16} color="#6D28D9" />
+                            <Text style={styles.activityFilePickerText}>Open / download {material.original_name}</Text>
+                          </Pressable>
 
                           <View style={styles.materialDivider} />
 
