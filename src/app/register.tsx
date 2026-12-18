@@ -18,6 +18,9 @@ import {
 
 import { COLORS } from "../constants/colors";
 
+const API_BASE_URL =
+  process.env.EXPO_PUBLIC_API_URL || "http://127.0.0.1:8000/api";
+
 export default function RegisterScreen() {
   const [firstName, setFirstName] = useState("");
   const [middleName, setMiddleName] = useState("");
@@ -38,8 +41,8 @@ export default function RegisterScreen() {
     setSuccessMessage("");
   };
 
-  // These buttons are UI entry points. OAuth must be configured in the
-  // Laravel API and Google/Facebook developer consoles before sign-in works.
+  // OAuth buttons are UI entry points.
+  // Provider authentication must be configured on the Laravel server.
   const handleSocialRegister = (provider: "Google" | "Facebook") => {
     Alert.alert(
       `${provider} sign-up not connected yet`,
@@ -68,7 +71,6 @@ export default function RegisterScreen() {
       return;
     }
 
-    // Allows letters, spaces, apostrophes, and hyphens in names.
     const nameRegex = /^[\p{L}\p{M}]+(?:[ '-][\p{L}\p{M}]+)*$/u;
 
     if (!nameRegex.test(trimmedFirstName)) {
@@ -107,8 +109,9 @@ export default function RegisterScreen() {
 
     try {
       console.log("SENDING REGISTRATION REQUEST...");
+      console.log("REGISTRATION API:", `${API_BASE_URL}/register`);
 
-      const response = await fetch("http://127.0.0.1:8000/api/register", {
+      const response = await fetch(`${API_BASE_URL}/register`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -127,7 +130,6 @@ export default function RegisterScreen() {
       console.log("REGISTRATION STATUS:", response.status);
 
       const responseText = await response.text();
-      console.log("SERVER RESPONSE:", responseText);
 
       let data: any;
 
@@ -359,7 +361,9 @@ export default function RegisterScreen() {
                   disabled={isLoading}
                 >
                   <Text style={styles.googleMark}>G</Text>
-                  <Text style={styles.socialButtonText}>Continue with Google</Text>
+                  <Text style={styles.socialButtonText}>
+                    Continue with Google
+                  </Text>
                 </TouchableOpacity>
 
                 <TouchableOpacity
@@ -369,7 +373,9 @@ export default function RegisterScreen() {
                   disabled={isLoading}
                 >
                   <Text style={styles.facebookMark}>f</Text>
-                  <Text style={styles.facebookButtonText}>Continue with Facebook</Text>
+                  <Text style={styles.facebookButtonText}>
+                    Continue with Facebook
+                  </Text>
                 </TouchableOpacity>
 
                 <View style={styles.orContainer}>
