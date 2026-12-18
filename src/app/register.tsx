@@ -2,6 +2,7 @@ import { router } from "expo-router";
 import { useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   Image,
   KeyboardAvoidingView,
   Platform,
@@ -35,6 +36,15 @@ export default function RegisterScreen() {
   const clearMessages = () => {
     setErrorMessage("");
     setSuccessMessage("");
+  };
+
+  // These buttons are UI entry points. OAuth must be configured in the
+  // Laravel API and Google/Facebook developer consoles before sign-in works.
+  const handleSocialRegister = (provider: "Google" | "Facebook") => {
+    Alert.alert(
+      `${provider} sign-up not connected yet`,
+      `The ${provider} sign-up button is ready in the interface, but provider authentication still needs to be configured on the Classora server.`
+    );
   };
 
   const handleRegister = async () => {
@@ -342,6 +352,26 @@ export default function RegisterScreen() {
                   )}
                 </TouchableOpacity>
 
+                <TouchableOpacity
+                  style={styles.googleButton}
+                  onPress={() => handleSocialRegister("Google")}
+                  activeOpacity={0.8}
+                  disabled={isLoading}
+                >
+                  <Text style={styles.googleMark}>G</Text>
+                  <Text style={styles.socialButtonText}>Continue with Google</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={styles.facebookButton}
+                  onPress={() => handleSocialRegister("Facebook")}
+                  activeOpacity={0.8}
+                  disabled={isLoading}
+                >
+                  <Text style={styles.facebookMark}>f</Text>
+                  <Text style={styles.facebookButtonText}>Continue with Facebook</Text>
+                </TouchableOpacity>
+
                 <View style={styles.orContainer}>
                   <View style={styles.orLine} />
                   <Text style={styles.orText}>OR</Text>
@@ -543,6 +573,49 @@ const styles = StyleSheet.create({
     color: COLORS.white,
     fontSize: 15,
     fontWeight: "800",
+  },
+  googleButton: {
+    height: 46,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#DADCE0",
+    backgroundColor: "#FFFFFF",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    marginTop: 4,
+    marginBottom: 10,
+  },
+  googleMark: {
+    color: "#4285F4",
+    fontSize: 19,
+    fontWeight: "800",
+    marginRight: 12,
+  },
+  facebookButton: {
+    height: 46,
+    borderRadius: 10,
+    backgroundColor: "#1877F2",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: 2,
+  },
+  facebookMark: {
+    color: "#FFFFFF",
+    fontSize: 23,
+    fontWeight: "800",
+    marginRight: 12,
+  },
+  socialButtonText: {
+    color: "#202124",
+    fontSize: 14,
+    fontWeight: "700",
+  },
+  facebookButtonText: {
+    color: "#FFFFFF",
+    fontSize: 14,
+    fontWeight: "700",
   },
   orContainer: {
     flexDirection: "row",

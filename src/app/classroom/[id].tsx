@@ -32,6 +32,8 @@ type Classroom = {
   description?: string | null;
   class_code: string;
   user_id: number;
+  creator_name?: string | null;
+  creator?: { name?: string | null } | null;
 };
 
 type User = {
@@ -207,6 +209,18 @@ export default function ClassroomScreen() {
   const [profileOpen, setProfileOpen] = useState(false);
   const [selectedMenuId, setSelectedMenuId] = useState<number | null>(null);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [roomMenuClassroom, setRoomMenuClassroom] = useState<Classroom | null>(null);
+  const [editRoomVisible, setEditRoomVisible] = useState(false);
+  const [roomEditSaving, setRoomEditSaving] = useState(false);
+  const [editRoomName, setEditRoomName] = useState("");
+  const [editRoomSubject, setEditRoomSubject] = useState("");
+  const [editRoomSection, setEditRoomSection] = useState("");
+  const [editRoomLevel, setEditRoomLevel] = useState("");
+  const [editRoomDescription, setEditRoomDescription] = useState("");
+  const [hiddenRoomIds, setHiddenRoomIds] = useState<number[]>([]);
+  const [emailNotificationsEnabled, setEmailNotificationsEnabled] = useState(true);
+  const [postCommentsEnabled, setPostCommentsEnabled] = useState(true);
+  const [mentionNotificationsEnabled, setMentionNotificationsEnabled] = useState(true);
 
   const [chatRecipient, setChatRecipient] = useState<User | null>(null);
   const [selectedGroupConversation, setSelectedGroupConversation] = useState<GroupConversation | null>(null);
@@ -244,6 +258,11 @@ export default function ClassroomScreen() {
   const [aiModalMode, setAiModalMode] = useState<
     "questions" | "quiz" | null
   >(null);
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiError, setAiError] = useState("");
+  const [aiItems, setAiItems] = useState<any[]>([]);
+  const [aiQuizAnswers, setAiQuizAnswers] = useState<Record<number, string>>({});
+  const [aiQuizSubmitted, setAiQuizSubmitted] = useState(false);
 
   // Calendar state
   const [calendarDate, setCalendarDate] = useState(new Date());
@@ -259,6 +278,15 @@ export default function ClassroomScreen() {
     !!selectedSubject &&
     !!user?.id &&
     Number(selectedSubject.user_id) === Number(user.id);
+
+  useEffect(() => {
+    if (!user?.id) return;
+    AsyncStorage.getItem(`classora_hidden_rooms_${user.id}`).then((saved) => {
+      if (saved) {
+        try { setHiddenRoomIds(JSON.parse(saved)); } catch { setHiddenRoomIds([]); }
+      }
+    }).catch(() => undefined);
+  }, [user?.id]);
 
   const activeChatMessages = selectedGroupConversation
     ? groupMessages[selectedGroupConversation.id] || []
@@ -1011,7 +1039,7 @@ export default function ClassroomScreen() {
       return;
     }
     if (!isInstructor) return;
-    if (activityDueDate.trim() && !/^\d{4}-\d{2}-\d{2}$/.test(activityDueDate.trim())) {
+    if (activityDueDate.trim() && !/^const isCorrectOption = isQuizAnswerCorrect(item, option);d{4}-\d{2}-\d{2}$/.test(activityDueDate.trim())) {
       Alert.alert("Invalid due date", "Use YYYY-MM-DD format, for example 2026-12-20.");
       return;
     }
@@ -1408,12 +1436,221 @@ export default function ClassroomScreen() {
     }
   }
 
+  function openRoomMenu(item: Classroom) {
+    setRoomMenuClassroom(item);
+  }
+
+  function openEditRoom(item: Classroom) {
+    setRoomMenuClassroom(item);
+    setEditRoomName(item.class_name || "");
+    setEditRoomSubject(item.subject || "");
+    setEditRoomSection(item.section || "");
+    setEditRoomLevel(item.level || "");
+    setEditRoomDescription(item.description || "");
+    setEditRoomVisible(true);
+  }
+
+  async function saveRoomEdits() {
+    if (!roomMenuClassroom) return;
+    if (!editRoomName.trim()) {
+      Alert.alert("Classroom name required", "Enter a name for this classroom.");
+      return;
+    }
+    try {
+      setRoomEditSaving(true);
+      const headers = await getHeaders();
+      const response = await fetch(`${API_URL}/classrooms/${roomMenuClassroom.id}`, {
+        method: "PUT",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          class_name: editRoomName.trim(),
+          subject: editRoomSubject.trim(),
+          section: editRoomSection.trim(),
+          level: editRoomLevel.trim(),
+          description: editRoomDescription.trim(),
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.message || "Unable to update this classroom.");
+      const updated = data.classroom || { ...roomMenuClassroom, class_name: editRoomName.trim(), subject: editRoomSubject.trim(), section: editRoomSection.trim(), level: editRoomLevel.trim(), description: editRoomDescription.trim() };
+      setClassrooms((previous) => previous.map((room) => room.id === updated.id ? { ...room, ...updated } : room));
+      setClassroom((previous) => previous?.id === updated.id ? { ...previous, ...updated } : previous);
+      setRoomMenuClassroom(null);
+      setEditRoomVisible(false);
+      Alert.alert("Classroom updated", "Your classroom details have been saved.");
+    } catch (err) {
+      Alert.alert("Update failed", err instanceof Error ? err.message : "Please try again.");
+    } finally {
+      setRoomEditSaving(false);
+    }
+  }
+
+  async function hideJoinedRoom(item: Classroom) {
+    setRoomMenuClassroom(null);
+
+    try {
+      const next = [...new Set([...hiddenRoomIds, item.id])];
+
+      if (user?.id) {
+        await AsyncStorage.setItem(
+          `classora_hidden_rooms_${user.id}`,
+          JSON.stringify(next)
+        );
+      }
+
+      setHiddenRoomIds(next);
+
+      Alert.alert(
+        "Classroom hidden",
+        `${item.class_name} has been hidden from your room list.`
+      );
+    } catch (error) {
+      Alert.alert(
+        "Unable to hide classroom",
+        "Your hidden classroom setting could not be saved."
+      );
+    }
+  }
+
+  async function reportRoom(item: Classroom) {
+    setRoomMenuClassroom(null);
+
+    try {
+      const headers = await getHeaders();
+
+      const response = await fetch(
+        `${API_URL}/classrooms/${item.id}/reports`,
+        {
+          method: "POST",
+          headers: {
+            ...headers,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            reason: "Abuse or inappropriate classroom content.",
+          }),
+        }
+      );
+
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        throw new Error(
+          data.message || "Unable to submit your report."
+        );
+      }
+
+      Alert.alert(
+        "Report submitted",
+        data.message || "Your report has been submitted for review."
+      );
+    } catch (error) {
+      Alert.alert(
+        "Report failed",
+        error instanceof Error ? error.message : "Please try again."
+      );
+    }
+  }
+
+  async function performUnenroll(item: Classroom) {
+    try {
+      const headers = await getHeaders();
+
+      const response = await fetch(
+        `${API_URL}/classrooms/${item.id}/unenroll`,
+        {
+          method: "DELETE",
+          headers,
+        }
+      );
+
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        throw new Error(
+          data.message || "Unable to unenroll from this classroom."
+        );
+      }
+
+      setClassrooms((previous) =>
+        previous.filter((room) => room.id !== item.id)
+      );
+
+      const nextHiddenIds = hiddenRoomIds.filter(
+        (roomId) => roomId !== item.id
+      );
+      setHiddenRoomIds(nextHiddenIds);
+
+      if (user?.id) {
+        await AsyncStorage.setItem(
+          `classora_hidden_rooms_${user.id}`,
+          JSON.stringify(nextHiddenIds)
+        );
+      }
+
+      setRoomMenuClassroom(null);
+
+      // This screen is mounted at /classroom/[id]. Once the user leaves
+      // the currently open classroom, do not clear `classroom` while
+      // remaining on this route; that would render the "Unable to open
+      // classroom" fallback. Navigate back to the dashboard instead.
+      if (Number(selectedSubjectId) === Number(item.id)) {
+        setSelectedSubjectId(0);
+        setActivePanel("home");
+        setMembers([]);
+        setMaterials([]);
+        setAnnouncements([]);
+        setActivities([]);
+        router.replace("/dashboard");
+        return;
+      }
+
+      await loadClassrooms();
+
+      if (Platform.OS === "web") {
+        window.alert(`You have left ${item.class_name}.`);
+      } else {
+        Alert.alert(
+          "Unenrolled",
+          `You have left ${item.class_name}.`
+        );
+      }
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Please try again.";
+
+      if (Platform.OS === "web") {
+        window.alert(`Unenrollment failed: ${message}`);
+      } else {
+        Alert.alert("Unenrollment failed", message);
+      }
+    }
+  }
+
   function unenrollSubject(item: Classroom) {
+    setRoomMenuClassroom(null);
+
     if (Number(item.user_id) === Number(user?.id)) {
       Alert.alert(
         "Created Classroom",
-        "You created this classroom. Use the classroom management option to delete it instead."
+        "You created this classroom. You cannot unenroll from your own classroom."
       );
+      return;
+    }
+
+    const confirmUnenroll = () => {
+      void performUnenroll(item);
+    };
+
+    if (Platform.OS === "web") {
+      if (
+        window.confirm(
+          `Are you sure you want to leave ${item.class_name}?`
+        )
+      ) {
+        confirmUnenroll();
+      }
+
       return;
     }
 
@@ -1425,12 +1662,7 @@ export default function ClassroomScreen() {
         {
           text: "Unenroll",
           style: "destructive",
-          onPress: () => {
-            Alert.alert(
-              "Not connected yet",
-              "The Laravel unenrollment endpoint still needs to be implemented."
-            );
-          },
+          onPress: confirmUnenroll,
         },
       ]
     );
@@ -1653,19 +1885,115 @@ export default function ClassroomScreen() {
     }
   }
 
-  function openMaterialAI(
+  async function openMaterialAI(
     material: Material,
     mode: "questions" | "quiz"
   ) {
     setSelectedMaterial(material);
     setAiModalMode(mode);
     setAiModalVisible(true);
+    setAiLoading(true);
+    setAiError("");
+    setAiItems([]);
+    setAiQuizAnswers({});
+    setAiQuizSubmitted(false);
+
+    try {
+      const headers = await getHeaders();
+      const response = await fetch(
+        `${API_URL}/classrooms/${material.classroom_id || selectedSubjectId}/materials/${material.id}/generate`,
+        {
+          method: "POST",
+          headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify({ mode }),
+        }
+      );
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(
+          data.message ||
+          (response.status === 429
+            ? "Too many requests. Please wait a minute and try again."
+            : `AI generation failed (HTTP ${response.status}).`)
+        );
+      }
+
+      const generatedItems = Array.isArray(data.items)
+        ? data.items
+        : Array.isArray(data.questions)
+          ? data.questions
+          : Array.isArray(data.data?.items)
+            ? data.data.items
+            : [];
+      if (!generatedItems.length) {
+        throw new Error("The AI did not return any questions. Please try again.");
+      }
+      setAiItems(generatedItems);
+    } catch (error) {
+      setAiError(error instanceof Error ? error.message : "Unable to generate study material.");
+    } finally {
+      setAiLoading(false);
+    }
   }
 
   function closeAIModal() {
     setAiModalVisible(false);
     setAiModalMode(null);
     setSelectedMaterial(null);
+    setAiLoading(false);
+    setAiError("");
+    setAiItems([]);
+    setAiQuizAnswers({});
+    setAiQuizSubmitted(false);
+  }
+
+  function getQuizOptions(item: any): string[] {
+    const raw = item.options ?? item.choices ?? item.answers ?? [];
+    if (Array.isArray(raw)) {
+      return raw.map((option: any) =>
+        typeof option === "string"
+          ? option
+          : String(option?.text ?? option?.label ?? option?.value ?? "")
+      ).filter(Boolean);
+    }
+    if (raw && typeof raw === "object") {
+      return Object.entries(raw).map(([key, value]) =>
+        `${key}. ${typeof value === "string" ? value : String((value as any)?.text ?? value)}`
+      );
+    }
+    return [];
+  }
+
+  function getCorrectQuizAnswer(item: any): string {
+    const answer = item.correct_answer ?? item.correctAnswer ?? item.answer ?? item.correct_option;
+    if (typeof answer === "number") {
+      const options = getQuizOptions(item);
+      return options[answer] ?? options[answer - 1] ?? String(answer);
+    }
+    return String(answer ?? "").trim();
+  }
+
+  function isQuizAnswerCorrect(item: any, selectedOption: string): boolean {
+    if (!selectedOption) return false;
+    const options = getQuizOptions(item);
+    const correct = getCorrectQuizAnswer(item).trim().toLowerCase();
+    const selected = selectedOption.trim().toLowerCase();
+    if (!correct) return false;
+    const selectedIndex = options.findIndex((option) => option === selectedOption);
+    const selectedLetter = selectedIndex >= 0 ? String.fromCharCode(97 + selectedIndex) : "";
+    const clean = (value: string) => value.replace(/^[a-z][.)]\s*/, "").trim();
+    return selected === correct ||
+      clean(selected) === clean(correct) ||
+      (!!selectedLetter && (correct === selectedLetter || correct === `${selectedLetter}.` || correct === `${selectedLetter})`));
+  }
+
+  function submitAIQuiz() {
+    setAiQuizSubmitted(true);
+  }
+
+  function restartAIQuiz() {
+    setAiQuizAnswers({});
+    setAiQuizSubmitted(false);
   }
 
   async function logout() {
@@ -1764,7 +2092,7 @@ export default function ClassroomScreen() {
     );
   }
 
-  const displayClasses = classrooms.length ? classrooms : [classroom];
+  const displayClasses = (classrooms.length ? classrooms : [classroom]).filter((item) => !hiddenRoomIds.includes(item.id));
 
   return (
     <View style={styles.page}>
@@ -1814,14 +2142,24 @@ export default function ClassroomScreen() {
             style={styles.menuItem}
             onPress={() => {
               setProfileOpen(false);
-              router.push("/login");
+              router.push({ pathname: "/login", params: { mode: "switch" } });
             }}
           >
-            <Text style={styles.menuText}>Switch Account</Text>
+            <Text style={styles.menuText}>Switch account</Text>
+          </Pressable>
+
+          <Pressable
+            style={styles.menuItem}
+            onPress={() => {
+              setProfileOpen(false);
+              router.push({ pathname: "/login", params: { mode: "add" } });
+            }}
+          >
+            <Text style={styles.menuText}>Add another account</Text>
           </Pressable>
 
           <Pressable style={styles.menuItem} onPress={logout}>
-            <Text style={styles.logoutText}>Log Out</Text>
+            <Text style={styles.logoutText}>Sign out</Text>
           </Pressable>
         </View>
       )}
@@ -2034,17 +2372,7 @@ export default function ClassroomScreen() {
             {/* HOME - ROOMS THE USER CREATED OR JOINED */}
             {activePanel === "home" && (
               <View style={styles.contentPanel}>
-                <View style={styles.homeRoomsHeader}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.pageTitle}>My Rooms</Text>
-                    <Text style={styles.subjectSubtitle}>
-                      Open a classroom to view its schedule, activities, calendar, and materials.
-                    </Text>
-                  </View>
-                  <Text style={styles.roomCount}>
-                    {displayClasses.length} {displayClasses.length === 1 ? "room" : "rooms"}
-                  </Text>
-                </View>
+
 
                 {sidebarLoading && classrooms.length === 0 ? (
                   <View style={styles.emptyFiles}>
@@ -2062,30 +2390,66 @@ export default function ClassroomScreen() {
                 ) : (
                   <View style={styles.cardsGrid}>
                     {displayClasses.map((item, index) => {
+                      const isRoomCreator = Number(item.user_id) === Number(user?.id);
+                      const roomColor = cardColors[index % cardColors.length];
                       return (
-                        <Pressable
-                          key={item.id}
-                          style={styles.classCard}
-                          onPress={() => openSubjectCard(item)}
-                        >
-                          <View style={[styles.cardBanner, { backgroundColor: cardColors[index % cardColors.length] }]}>
-                            <View style={styles.roomCardTopRow}>
-                              <Feather name="book-open" size={22} color="#FFFFFF" />
+                        <View key={item.id} style={styles.classCard}>
+                          <Pressable style={styles.roomCardPressable} onPress={() => openSubjectCard(item)}>
+                            <View style={[styles.roomCardHero, { backgroundColor: roomColor }]}>
+                              <View style={styles.roomHeroOrbLarge} />
+                              <View style={styles.roomHeroOrbSmall} />
+                              <View style={styles.roomHeroTopLine}>
+                                <View style={styles.roomHeroIconTile}>
+                                  <Feather name="book-open" size={22} color={roomColor} />
+                                </View>
+                                <Pressable
+                                  accessibilityRole="button"
+                                  accessibilityLabel={`More options for ${item.class_name}`}
+                                  hitSlop={10}
+                                  style={styles.roomMoreButton}
+                                  onPress={(event) => { event.stopPropagation(); openRoomMenu(item); }}
+                                >
+                                  <Feather name="more-vertical" size={20} color="#FFFFFF" />
+                                </Pressable>
+                              </View>
+                              <View style={styles.roomHeroTextBlock}>
+                                <Text style={styles.roomHeroEyebrow}>CLASSROOM</Text>
+                                <Text style={styles.roomHeroTitle} numberOfLines={2}>{item.class_name}</Text>
+                                <Text style={styles.roomHeroSubject} numberOfLines={1}>
+                                  {item.subject || "General classroom"}{item.section ? `  ·  ${item.section}` : ""}
+                                </Text>
+                              </View>
+                              <View style={styles.roomHeroBottomRow}>
+                                <View style={styles.creatorNameRow}>
+                                  <Feather name="user" size={13} color="rgba(255,255,255,0.9)" />
+                                  <Text style={styles.creatorNameText} numberOfLines={1}>
+                                    {item.creator_name || item.creator?.name || (isRoomCreator ? user?.name : null) || "Classroom creator"}
+                                  </Text>
+                                </View>
+                                <Feather name="arrow-up-right" size={16} color="rgba(255,255,255,0.9)" />
+                              </View>
                             </View>
-                            <Text style={styles.cardTitle} numberOfLines={2}>
-                              {item.class_name}
-                            </Text>
-                            <Text style={styles.cardSection} numberOfLines={1}>
-                              {item.subject || "Classroom"}{item.section ? ` · ${item.section}` : ""}
-                            </Text>
-                          </View>
-                          <View style={styles.cardBody}>
-                            <Text style={styles.roomLevelText} numberOfLines={1}>
-                              {item.level || "Level not specified"}
-                            </Text>
-                            <Text style={styles.cardOpenText}>Open classroom  →</Text>
-                          </View>
-                        </Pressable>
+                            <View style={styles.roomCardDetails}>
+                              <View style={styles.roomDetailLine}>
+                                <View style={styles.roomDetailIcon}><Feather name="layers" size={15} color="#7650C8" /></View>
+                                <View style={styles.roomDetailTextWrap}>
+                                  <Text style={styles.roomDetailLabel}>YEAR / LEVEL</Text>
+                                  <Text style={styles.roomDetailValue} numberOfLines={1}>{item.level || "Not specified"}</Text>
+                                </View>
+                              </View>
+                              {item.description ? (
+                                <Text style={styles.roomDescriptionPreview} numberOfLines={2}>{item.description}</Text>
+                              ) : (
+                                <Text style={styles.roomDescriptionPlaceholder}>Your classroom space for learning and collaboration.</Text>
+                              )}
+                              <View style={styles.roomCardDivider} />
+                              <View style={styles.roomCardOpenRow}>
+                                <Text style={styles.roomCardOpenText}>Open classroom</Text>
+                                <View style={styles.roomCardArrow}><Feather name="arrow-right" size={15} color="#FFFFFF" /></View>
+                              </View>
+                            </View>
+                          </Pressable>
+                        </View>
                       );
                     })}
                   </View>
@@ -2891,45 +3255,57 @@ export default function ClassroomScreen() {
               </View>
             )}
 
-            {/* SETTINGS */}
-            {activePanel === "settings" && selectedSubject && (
-              <View style={styles.contentPanel}>
-                <Text style={styles.pageTitle}>Settings</Text>
-                <Text style={styles.subjectSubtitle}>
-                  Manage {selectedSubject.class_name}
-                </Text>
-
-                <View style={styles.settingRow}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.settingTitle}>
-                      Subject Information
-                    </Text>
-                    <Text style={styles.filesSubtitle}>
-                      {selectedSubject.subject} · {selectedSubject.section}
-                    </Text>
+            {/* SETTINGS - ACCOUNT PROFILE AND NOTIFICATION PREFERENCES */}
+            {activePanel === "settings" && (
+              <View style={[styles.contentPanel, styles.settingsPage]}>
+                <View style={styles.settingsSectionCard}>
+                  <Text style={styles.settingsSectionTitle}>Profile</Text>
+                  <Text style={styles.settingsFieldLabel}>Profile picture</Text>
+                  <View style={styles.settingsProfileRow}>
+                    <View style={styles.settingsAvatar}>
+                      <Text style={styles.settingsAvatarText}>{(user?.name || user?.email || "U").charAt(0).toUpperCase()}</Text>
+                    </View>
+                    <Pressable onPress={() => router.push("/profile")}>
+                      <Text style={styles.settingsLink}>Change</Text>
+                    </Pressable>
                   </View>
-                </View>
-
-                <View style={styles.settingRow}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.settingTitle}>Class Code</Text>
-                    <Text style={styles.filesSubtitle}>
-                      {selectedSubject.class_code}
-                    </Text>
-                  </View>
-                  <Pressable onPress={() => copyClassCode(selectedSubject)}>
-                    <Text style={styles.settingAction}>Copy</Text>
+                  <Text style={styles.settingsFieldLabel}>Account settings</Text>
+                  <Text style={styles.settingsDescription}>Manage your Classora account information and sign-in details.</Text>
+                  <Pressable style={styles.settingsInlineAction} onPress={() => router.push("/profile")}>
+                    <Text style={styles.settingsLink}>Manage account</Text>
                   </Pressable>
+                  <Text style={styles.settingsFieldLabel}>Name</Text>
+                  <Text style={styles.settingsDescription}>{user?.name || "Your name has not been added yet."}</Text>
+                  <Pressable style={styles.settingsInlineAction} onPress={() => router.push("/profile")}>
+                    <Text style={styles.settingsLink}>Change name</Text>
+                  </Pressable>
+                  <Text style={styles.settingsDescription}>To update your name and profile information, open your account profile.</Text>
                 </View>
 
-                <Pressable
-                  style={styles.unenrollButton}
-                  onPress={() => unenrollSubject(selectedSubject)}
-                >
-                  <Text style={styles.unenrollText}>
-                    Unenroll from this subject
-                  </Text>
-                </Pressable>
+                <View style={styles.settingsSectionCard}>
+                  <Text style={styles.settingsSectionTitle}>Notifications</Text>
+                  <Text style={styles.settingsSubheading}>Email</Text>
+                  <Text style={styles.settingsDescription}>These settings apply to the notifications you receive by email.</Text>
+                  <View style={styles.settingsPreferenceRow}>
+                    <Text style={styles.settingsPreferenceLabel}>Allow email notifications</Text>
+                    <Pressable accessibilityRole="switch" accessibilityState={{ checked: emailNotificationsEnabled }} onPress={() => setEmailNotificationsEnabled(v => !v)} style={[styles.settingsSwitch, emailNotificationsEnabled && styles.settingsSwitchOn]}>
+                      <View style={[styles.settingsSwitchThumb, emailNotificationsEnabled && styles.settingsSwitchThumbOn]} />
+                    </Pressable>
+                  </View>
+                  <Text style={styles.settingsSubheading}>Comments</Text>
+                  <View style={styles.settingsPreferenceRow}>
+                    <Text style={styles.settingsPreferenceLabel}>Comments on your posts</Text>
+                    <Pressable accessibilityRole="switch" accessibilityState={{ checked: postCommentsEnabled }} onPress={() => setPostCommentsEnabled(v => !v)} style={[styles.settingsSwitch, postCommentsEnabled && styles.settingsSwitchOn]}>
+                      <View style={[styles.settingsSwitchThumb, postCommentsEnabled && styles.settingsSwitchThumbOn]} />
+                    </Pressable>
+                  </View>
+                  <View style={styles.settingsPreferenceRow}>
+                    <Text style={styles.settingsPreferenceLabel}>Comments that mention you</Text>
+                    <Pressable accessibilityRole="switch" accessibilityState={{ checked: mentionNotificationsEnabled }} onPress={() => setMentionNotificationsEnabled(v => !v)} style={[styles.settingsSwitch, mentionNotificationsEnabled && styles.settingsSwitchOn]}>
+                      <View style={[styles.settingsSwitchThumb, mentionNotificationsEnabled && styles.settingsSwitchThumbOn]} />
+                    </Pressable>
+                  </View>
+                </View>
               </View>
             )}
           </ScrollView>
@@ -2971,6 +3347,57 @@ export default function ClassroomScreen() {
           {plusMenuOpen ? "×" : "＋"}
         </Text>
       </Pressable>
+
+      {/* ROOM CARD ACTIONS */}
+      <Modal visible={!!roomMenuClassroom && !editRoomVisible} transparent animationType="fade" onRequestClose={() => setRoomMenuClassroom(null)}>
+        <Pressable style={styles.modalBackdrop} onPress={() => setRoomMenuClassroom(null)}>
+          <Pressable style={styles.roomActionsModal} onPress={() => {}}>
+            <View style={styles.modalHeader}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.modalTitle} numberOfLines={1}>{roomMenuClassroom?.class_name}</Text>
+                <Text style={styles.modalSubtitle}>{Number(roomMenuClassroom?.user_id) === Number(user?.id) ? "Room creator" : "Joined classroom"}</Text>
+              </View>
+              <Pressable onPress={() => setRoomMenuClassroom(null)}><Feather name="x" size={22} color="#625A70" /></Pressable>
+            </View>
+            {roomMenuClassroom && Number(roomMenuClassroom.user_id) === Number(user?.id) ? (
+              <>
+                <Pressable style={styles.roomActionRow} onPress={() => { const room = roomMenuClassroom; setRoomMenuClassroom(null); void shareClassroom(room); }}><Feather name="share-2" size={18} color="#6D28D9" /><Text style={styles.roomActionText}>Share invite</Text></Pressable>
+                <Pressable style={styles.roomActionRow} onPress={() => { const room = roomMenuClassroom; setRoomMenuClassroom(null); void copyClassCode(room); }}><Feather name="copy" size={18} color="#6D28D9" /><Text style={styles.roomActionText}>Copy class code</Text></Pressable>
+                <Pressable style={styles.roomActionRow} onPress={() => openEditRoom(roomMenuClassroom)}><Feather name="edit-3" size={18} color="#6D28D9" /><Text style={styles.roomActionText}>Edit classroom</Text></Pressable>
+              </>
+            ) : roomMenuClassroom ? (
+              <>
+                <Pressable style={styles.roomActionRow} onPress={() => unenrollSubject(roomMenuClassroom!)}><Feather name="log-out" size={18} color="#DC2626" /><Text style={[styles.roomActionText, { color: "#DC2626" }]}>Unenroll</Text></Pressable>
+                <Pressable style={styles.roomActionRow} onPress={() => reportRoom(roomMenuClassroom!)}><Feather name="flag" size={18} color="#8B5CF6" /><Text style={styles.roomActionText}>Report abuse</Text></Pressable>
+                <Pressable style={styles.roomActionRow} onPress={() => hideJoinedRoom(roomMenuClassroom!)}><Feather name="eye-off" size={18} color="#6D28D9" /><Text style={styles.roomActionText}>Hide</Text></Pressable>
+              </>
+            ) : null}
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      {/* EDIT CLASSROOM */}
+      <Modal visible={editRoomVisible} transparent animationType="fade" onRequestClose={() => setEditRoomVisible(false)}>
+        <View style={styles.modalBackdrop}>
+          <View style={styles.roomEditModal}>
+            <View style={styles.modalHeader}>
+              <View style={{ flex: 1 }}><Text style={styles.modalTitle}>Edit classroom</Text><Text style={styles.modalSubtitle}>Update the room details.</Text></View>
+              <Pressable onPress={() => { setEditRoomVisible(false); setRoomMenuClassroom(null); }}><Feather name="x" size={22} color="#625A70" /></Pressable>
+            </View>
+            <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ gap: 10, paddingTop: 14 }}>
+              <Text style={styles.roomEditLabel}>Classroom name</Text><TextInput value={editRoomName} onChangeText={setEditRoomName} style={styles.formInput} placeholder="Classroom name" />
+              <Text style={styles.roomEditLabel}>Subject</Text><TextInput value={editRoomSubject} onChangeText={setEditRoomSubject} style={styles.formInput} placeholder="Subject" />
+              <Text style={styles.roomEditLabel}>Year / Level</Text><TextInput value={editRoomLevel} onChangeText={setEditRoomLevel} style={styles.formInput} placeholder="Year or level" />
+              <Text style={styles.roomEditLabel}>Section</Text><TextInput value={editRoomSection} onChangeText={setEditRoomSection} style={styles.formInput} placeholder="Section" />
+              <Text style={styles.roomEditLabel}>Description</Text><TextInput value={editRoomDescription} onChangeText={setEditRoomDescription} style={[styles.formInput, { minHeight: 86, textAlignVertical: "top" }]} placeholder="Classroom description" multiline />
+            </ScrollView>
+            <View style={styles.roomEditButtons}>
+              <Pressable style={styles.postCancelButton} onPress={() => { setEditRoomVisible(false); setRoomMenuClassroom(null); }}><Text style={styles.postCancelText}>Cancel</Text></Pressable>
+              <Pressable style={[styles.primaryButton, roomEditSaving && { opacity: 0.6 }]} disabled={roomEditSaving} onPress={saveRoomEdits}><Text style={styles.primaryButtonText}>{roomEditSaving ? "Saving..." : "Save changes"}</Text></Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
 
       {/* PRIVATE MESSAGE MODAL */}
       <Modal
@@ -3497,107 +3924,168 @@ export default function ClassroomScreen() {
         onRequestClose={closeAIModal}
       >
         <View style={styles.modalBackdrop}>
-          <View style={styles.aiModal}>
+          <View style={[styles.aiModal, { maxHeight: "90%" }]}>
             <View style={styles.modalHeader}>
               <View style={{ flex: 1 }}>
                 <Text style={styles.modalTitle}>
-                  {aiModalMode === "questions"
-                    ? "Possible Questions & Answers"
-                    : "Practice Quiz"}
+                  {aiModalMode === "questions" ? "Possible Questions & Answers" : "Practice Quiz"}
                 </Text>
-                <Text style={styles.modalSubtitle}>
+                <Text style={styles.modalSubtitle} numberOfLines={1}>
                   {selectedMaterial?.original_name}
                 </Text>
               </View>
-
-              <Pressable onPress={closeAIModal}>
+              <Pressable onPress={closeAIModal} accessibilityLabel="Close AI study tool">
                 <Text style={styles.closeButton}>×</Text>
               </Pressable>
             </View>
 
-            {aiModalMode === "questions" ? (
-              <View style={styles.aiModalContent}>
+            {aiLoading ? (
+              <View style={{ paddingVertical: 42, alignItems: "center" }}>
+                <ActivityIndicator size="large" color="#6D28D9" />
+                <Text style={[styles.aiModalDescription, { textAlign: "center" }]}>
+                  Reading your document and preparing {aiModalMode === "quiz" ? "your quiz" : "questions and answers"}...
+                </Text>
+              </View>
+            ) : aiError ? (
+              <View style={{ paddingVertical: 24 }}>
                 <View style={styles.aiFeatureIcon}>
-                  <Feather
-                    name="book-open"
-                    size={27}
-                    color="#6D28D9"
-                  />
+                  <Feather name="alert-circle" size={26} color="#B42318" />
                 </View>
-
-                <Text style={styles.aiModalHeading}>
-                  Study questions from this document
-                </Text>
-                <Text style={styles.aiModalDescription}>
-                  Classora will analyze this specific classroom document and
-                  generate possible examination questions with their answers.
-                </Text>
-
-                <View style={styles.aiInfoBox}>
-                  <Text style={styles.aiInfoTitle}>What you can study</Text>
-                  <Text style={styles.aiInfoText}>
-                    • Possible examination questions
-                  </Text>
-                  <Text style={styles.aiInfoText}>
-                    • Answers directly underneath each question
-                  </Text>
-                  <Text style={styles.aiInfoText}>
-                    • Important concepts from the document
-                  </Text>
-                  <Text style={styles.aiInfoText}>
-                    • Questions based on this document only
-                  </Text>
-                </View>
+                <Text style={styles.aiModalHeading}>Generation unsuccessful</Text>
+                <Text style={styles.aiModalDescription}>{aiError}</Text>
+                <Pressable
+                  style={[styles.modalDoneButton, { alignSelf: "flex-start" }]}
+                  onPress={() => selectedMaterial && aiModalMode && openMaterialAI(selectedMaterial, aiModalMode)}
+                >
+                  <Text style={styles.modalDoneText}>Try again</Text>
+                </Pressable>
               </View>
             ) : (
-              <View style={styles.aiModalContent}>
-                <View style={styles.aiFeatureIcon}>
-                  <Feather
-                    name="check-square"
-                    size={27}
-                    color="#6D28D9"
-                  />
-                </View>
-
-                <Text style={styles.aiModalHeading}>
-                  Test your understanding
-                </Text>
-                <Text style={styles.aiModalDescription}>
-                  Generate a practice quiz based on this uploaded classroom
-                  document. Answer the questions and check your results.
-                </Text>
-
-                <View style={styles.aiInfoBox}>
-                  <Text style={styles.aiInfoTitle}>Practice quiz features</Text>
-                  <Text style={styles.aiInfoText}>
-                    • Automatically generated questions
-                  </Text>
-                  <Text style={styles.aiInfoText}>
-                    • Multiple-choice answers
-                  </Text>
-                  <Text style={styles.aiInfoText}>
-                    • Automatic scoring
-                  </Text>
-                  <Text style={styles.aiInfoText}>
-                    • Correct answers after submission
-                  </Text>
-                  <Text style={styles.aiInfoText}>
-                    • Option to retake the quiz
-                  </Text>
-                </View>
-              </View>
+              <ScrollView
+                style={{ flexGrow: 0, flexShrink: 1 }}
+                contentContainerStyle={{ paddingVertical: 16, gap: 13 }}
+                showsVerticalScrollIndicator
+              >
+                {aiModalMode === "questions" ? (
+                  <>
+                    <Text style={styles.aiModalDescription}>
+                      Review these questions and answers generated from the uploaded document.
+                    </Text>
+                    {aiItems.map((item, index) => (
+                      <View key={`ai-question-${index}`} style={styles.aiInfoBox}>
+                        <Text style={styles.aiInfoTitle}>Question {index + 1}</Text>
+                        <Text style={styles.aiModalHeading}>
+                          {String(item.question ?? item.prompt ?? item.title ?? "Question")}
+                        </Text>
+                        <Text style={[styles.aiInfoText, { marginTop: 7, fontWeight: "700" }]}>
+                          Answer
+                        </Text>
+                        <Text style={styles.aiInfoText}>
+                          {String(item.answer ?? item.correct_answer ?? item.explanation ?? "No answer was provided.")}
+                        </Text>
+                        {!!item.explanation && item.answer && (
+                          <Text style={[styles.aiInfoText, { marginTop: 5, fontStyle: "italic" }]}>
+                            {String(item.explanation)}
+                          </Text>
+                        )}
+                      </View>
+                    ))}
+                  </>
+                ) : (
+                  <>
+                    <View>
+                      <Text style={styles.aiModalHeading}>Test your understanding</Text>
+                      <Text style={styles.aiModalDescription}>
+                        Choose one answer for each question, then submit to see your score.
+                      </Text>
+                    </View>
+                    {aiItems.map((item, index) => {
+                      const options = getQuizOptions(item);
+                      const selectedAnswer = aiQuizAnswers[index];
+                      const isCorrect = isQuizAnswerCorrect(item, selectedAnswer || "");
+                      const correctAnswer = getCorrectQuizAnswer(item);
+                      return (
+                        <View key={`ai-quiz-${index}`} style={styles.aiInfoBox}>
+                          <Text style={styles.aiInfoTitle}>Question {index + 1} of {aiItems.length}</Text>
+                          <Text style={styles.aiModalHeading}>
+                            {String(item.question ?? item.prompt ?? "Question")}
+                          </Text>
+                          {options.map((option, optionIndex) => {
+                            const isSelected = selectedAnswer === option;
+                            const isCorrectOption = isQuizAnswerCorrect(item, option);
+                            return (
+                              <Pressable
+                                key={`ai-option-${index}-${optionIndex}`}
+                                disabled={aiQuizSubmitted}
+                                onPress={() => setAiQuizAnswers((previous) => ({ ...previous, [index]: option }))}
+                                style={{
+                                  padding: 11,
+                                  borderRadius: 9,
+                                  borderWidth: 1,
+                                  borderColor: aiQuizSubmitted && isCorrectOption
+                                    ? "#15965C"
+                                    : isSelected ? "#6D28D9" : "#E4DDEC",
+                                  backgroundColor: aiQuizSubmitted && isCorrectOption
+                                    ? "#EAF8F0"
+                                    : isSelected ? "#F1ECFF" : "#FFFFFF",
+                                  marginTop: 8,
+                                }}
+                              >
+                                <Text style={{ color: "#403451", fontSize: 13 }}>
+                                  {option}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                          {aiQuizSubmitted && (
+                            <View style={{ marginTop: 10 }}>
+                              <Text style={{ color: isCorrect ? "#16834F" : "#B42318", fontSize: 12, fontWeight: "700" }}>
+                                {isCorrect ? "Correct" : `Correct answer: ${correctAnswer || "Not provided"}`}
+                              </Text>
+                              {!!item.explanation && (
+                                <Text style={[styles.aiInfoText, { marginTop: 5 }]}>
+                                  {String(item.explanation)}
+                                </Text>
+                              )}
+                            </View>
+                          )}
+                        </View>
+                      );
+                    })}
+                    {aiQuizSubmitted && (
+                      <View style={[styles.aiInfoBox, { backgroundColor: "#F1ECFF" }]}>
+                        <Text style={styles.aiInfoTitle}>Your result</Text>
+                        <Text style={[styles.aiModalHeading, { fontSize: 22 }]}>
+                          {aiItems.reduce((score, item, index) => {
+                            const answer = aiQuizAnswers[index];
+                            const correct = getCorrectQuizAnswer(item);
+                            return score + (answer && correct && isQuizAnswerCorrect(item, answer) ? 1 : 0);
+                          }, 0)} / {aiItems.length}
+                        </Text>
+                        <Text style={styles.aiInfoText}>You answered {Object.keys(aiQuizAnswers).length} of {aiItems.length} questions.</Text>
+                      </View>
+                    )}
+                  </>
+                )}
+              </ScrollView>
             )}
 
-            <View style={styles.aiModalFooter}>
-              <Text style={styles.demoNote}>
-                AI generation and quiz functions still need to be connected to
-                your Laravel AI endpoints.
-              </Text>
-
-              <Pressable
-                style={styles.modalDoneButton}
-                onPress={closeAIModal}
-              >
+            <View style={[styles.aiModalFooter, { flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 9 }]}>
+              {aiModalMode === "quiz" && !aiLoading && !aiError && !aiQuizSubmitted && (
+                <Pressable
+                  style={[styles.modalDoneButton, { marginTop: 0, opacity: Object.keys(aiQuizAnswers).length ? 1 : 0.5 }]}
+                  disabled={!Object.keys(aiQuizAnswers).length}
+                  onPress={submitAIQuiz}
+                >
+                  <Text style={styles.modalDoneText}>Submit quiz</Text>
+                </Pressable>
+              )}
+              {aiModalMode === "quiz" && aiQuizSubmitted && (
+                <Pressable style={[styles.modalDoneButton, { marginTop: 0 }]} onPress={restartAIQuiz}>
+                  <Text style={styles.modalDoneText}>Retake quiz</Text>
+                </Pressable>
+              )}
+              <Pressable style={[styles.modalDoneButton, { marginTop: 0 }]} onPress={closeAIModal}>
                 <Text style={styles.modalDoneText}>Close</Text>
               </Pressable>
             </View>
@@ -3708,6 +4196,24 @@ const styles = StyleSheet.create({
   menuItem: { paddingVertical: 12 },
   menuText: { color: "#35264C", fontSize: 14 },
   logoutText: { color: "#DC2626", fontSize: 14, fontWeight: "600" },
+
+  settingsPage: { width: "100%", maxWidth: 1040, alignSelf: "center", gap: 26, paddingTop: 12, padding: 0, backgroundColor: "transparent", borderWidth: 0, borderRadius: 0 },
+  settingsSectionCard: { width: "100%", backgroundColor: "#FFFFFF", borderWidth: 1, borderColor: "#DAD6E0", borderRadius: 10, paddingHorizontal: 26, paddingVertical: 25, marginBottom: 2, elevation: 1 },
+  settingsSectionTitle: { color: "#292333", fontSize: 30, fontWeight: "400", marginBottom: 14 },
+  settingsSubheading: { color: "#292333", fontSize: 19, fontWeight: "500", marginTop: 22, marginBottom: 6 },
+  settingsFieldLabel: { color: "#302B37", fontSize: 14, fontWeight: "600", marginTop: 14, marginBottom: 6 },
+  settingsDescription: { color: "#5F5B66", fontSize: 14, lineHeight: 21, marginTop: 3 },
+  settingsProfileRow: { flexDirection: "row", alignItems: "center", gap: 14, marginVertical: 10, minHeight: 48 },
+  settingsAvatar: { width: 46, height: 46, borderRadius: 23, backgroundColor: "#6D28D9", alignItems: "center", justifyContent: "center" },
+  settingsAvatarText: { color: "#FFFFFF", fontSize: 17, fontWeight: "700" },
+  settingsLink: { color: "#2563C7", fontSize: 15, fontWeight: "600" },
+  settingsInlineAction: { alignSelf: "flex-start", marginTop: 5, marginBottom: 3 },
+  settingsPreferenceRow: { minHeight: 62, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 16, borderBottomWidth: 1, borderBottomColor: "#ECE9EF", paddingVertical: 12 },
+  settingsPreferenceLabel: { color: "#302B37", fontSize: 15, flex: 1 },
+  settingsSwitch: { width: 54, height: 30, borderRadius: 16, backgroundColor: "#D4D0D9", justifyContent: "center", padding: 3 },
+  settingsSwitchOn: { backgroundColor: "#2563C7" },
+  settingsSwitchThumb: { width: 24, height: 24, borderRadius: 12, backgroundColor: "#FFFFFF", alignSelf: "flex-start" },
+  settingsSwitchThumbOn: { alignSelf: "flex-end" },
 
   body: { flex: 1, flexDirection: "row" },
 
@@ -4268,12 +4774,44 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderRadius: 20,
   },
+  roomCardPressable: { width: "100%", height: "100%" },
+  roomCardHero: { minHeight: 155, paddingHorizontal: 15, paddingTop: 13, paddingBottom: 12, justifyContent: "space-between", overflow: "hidden" },
+  roomHeroOrbLarge: { position: "absolute", width: 190, height: 190, borderRadius: 100, right: -58, top: -78, backgroundColor: "rgba(255,255,255,0.11)" },
+  roomHeroOrbSmall: { position: "absolute", width: 105, height: 105, borderRadius: 60, right: 35, bottom: -62, backgroundColor: "rgba(255,255,255,0.09)" },
+  roomHeroTopLine: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", zIndex: 1 },
+  roomHeroIconTile: { width: 37, height: 37, borderRadius: 13, backgroundColor: "#FFFFFF", alignItems: "center", justifyContent: "center", shadowColor: "#24143B", shadowOpacity: 0.12, shadowRadius: 8, shadowOffset: { width: 0, height: 3 }, elevation: 3 },
+  roomHeroTextBlock: { marginTop: 9, zIndex: 1 },
+  roomHeroEyebrow: { color: "rgba(255,255,255,0.78)", fontSize: 9, fontWeight: "800", letterSpacing: 1.6, marginBottom: 5 },
+  roomHeroTitle: { color: "#FFFFFF", fontSize: 18, lineHeight: 23, fontWeight: "800", letterSpacing: -0.35 },
+  roomHeroSubject: { color: "rgba(255,255,255,0.91)", fontSize: 12, fontWeight: "600", marginTop: 6 },
+  roomHeroBottomRow: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginTop: 9, zIndex: 1 },
+  creatorNameRow: { flexDirection: "row", alignItems: "center", gap: 6, flex: 1, paddingRight: 8 },
+  creatorNameText: { color: "rgba(255,255,255,0.96)", fontSize: 11, fontWeight: "700", flexShrink: 1 },
+  roomCardDetails: { minHeight: 112, backgroundColor: "#FFFFFF", paddingHorizontal: 17, paddingTop: 15, paddingBottom: 13, justifyContent: "space-between" },
+  roomDetailLine: { flexDirection: "row", alignItems: "center", gap: 10 },
+  roomDetailIcon: { width: 31, height: 31, borderRadius: 10, backgroundColor: "#F3EEFF", alignItems: "center", justifyContent: "center" },
+  roomDetailTextWrap: { flex: 1, gap: 2 },
+  roomDetailLabel: { color: "#9A93A7", fontSize: 8, fontWeight: "800", letterSpacing: 1 },
+  roomDetailValue: { color: "#352342", fontSize: 12, fontWeight: "700" },
+  roomDescriptionPreview: { color: "#777084", fontSize: 10, lineHeight: 14, marginTop: 7, minHeight: 24 },
+  roomDescriptionPlaceholder: { color: "#A19AAA", fontSize: 10, lineHeight: 14, marginTop: 7, minHeight: 24 },
+  roomCardDivider: { height: 1, backgroundColor: "#F0ECF5", marginTop: 10, marginBottom: 9 },
+  roomCardOpenRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
+  roomCardOpenText: { color: "#6D35C5", fontSize: 12, fontWeight: "800" },
+  roomCardArrow: { width: 27, height: 27, borderRadius: 14, backgroundColor: "#6D28D9", alignItems: "center", justifyContent: "center" },
   roomCardTopRow: {
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
     marginBottom: 17,
   },
+  roomMoreButton: { width: 34, height: 34, borderRadius: 17, backgroundColor: "rgba(255,255,255,0.16)", alignItems: "center", justifyContent: "center" },
+  roomActionsModal: { width: "100%", maxWidth: 360, backgroundColor: "#FFFFFF", borderRadius: 18, padding: 18, shadowColor: "#21133A", shadowOpacity: 0.15, shadowRadius: 18, shadowOffset: { width: 0, height: 8 }, elevation: 8 },
+  roomActionRow: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 13, paddingHorizontal: 8, borderBottomWidth: 1, borderBottomColor: "#F1EDF6" },
+  roomActionText: { color: "#352342", fontSize: 14, fontWeight: "600" },
+  roomEditModal: { width: "100%", maxWidth: 480, maxHeight: "88%", backgroundColor: "#FFFFFF", borderRadius: 18, padding: 18 },
+  roomEditLabel: { color: "#625A70", fontSize: 12, fontWeight: "700", marginBottom: -5 },
+  roomEditButtons: { flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 10, paddingTop: 14, borderTopWidth: 1, borderTopColor: "#EEEAF5", marginTop: 12 },
   roomTypeBadge: {
     backgroundColor: "rgba(255,255,255,0.2)",
     paddingHorizontal: 9,
@@ -4287,21 +4825,28 @@ const styles = StyleSheet.create({
     width: "100%",
     flexDirection: "row",
     flexWrap: "wrap",
-    columnGap: 18,
-    rowGap: 18,
+    columnGap: 15,
+    rowGap: 15,
     alignItems: "stretch",
   },
 
   classCard: {
-    width: "31%",
-    minWidth: 210,
+    width: "29%",
+    minWidth: 220,
+    maxWidth: 350,
+    flexGrow: 1,
     flexShrink: 1,
     backgroundColor: "#FFFFFF",
-    borderRadius: 15,
+    borderRadius: 19,
     borderWidth: 1,
-    borderColor: "#DCD9E2",
-    overflow: "visible",
-    marginBottom: 4,
+    borderColor: "#E8E2F0",
+    overflow: "hidden",
+    marginBottom: 5,
+    shadowColor: "#281744",
+    shadowOpacity: 0.09,
+    shadowRadius: 14,
+    shadowOffset: { width: 0, height: 6 },
+    elevation: 4,
   },
 
   cardBanner: {

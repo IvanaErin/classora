@@ -1,6 +1,6 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { router } from "expo-router";
-import { useState } from "react";
+import { router, useLocalSearchParams } from "expo-router";
+import { useEffect, useRef, useState } from "react";
 
 import {
   ActivityIndicator,
@@ -24,6 +24,8 @@ import { COLORS } from "../constants/colors";
 const API_BASE_URL =
   process.env.EXPO_PUBLIC_API_URL || "http://127.0.0.1:8000/api";
 
+const API_ORIGIN = API_BASE_URL.replace(/\/api\/?$/, "");
+
 export default function LoginScreen() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -33,8 +35,147 @@ export default function LoginScreen() {
   const { width } = useWindowDimensions();
   const isDesktop = width >= 800;
 
+  // OAuth callback parameters
+  const params = useLocalSearchParams<{
+    social_code?: string | string[];
+    social_error?: string | string[];
+  }>();
+
+  const socialCode = Array.isArray(params.social_code)
+    ? params.social_code[0]
+    : params.social_code;
+
+  const socialError = Array.isArray(params.social_error)
+    ? params.social_error[0]
+    : params.social_error;
+
+  const processedSocialCode = useRef<string | null>(null);
+
   // =========================
-  // LOGIN
+  // HANDLE GOOGLE / FACEBOOK CALLBACK
+  // =========================
+
+  useEffect(() => {
+    if (socialError) {
+      const messages: Record<string, string> = {
+        provider: "Unsupported sign-in provider.",
+        email: "The provider did not return an email address.",
+        unverified: "Your Google email must be verified.",
+        existing:
+          "An account with this email already exists. Please use your existing login method.",
+        failed: "Social sign-in failed. Please try again.",
+      };
+
+      setErrorMessage(
+        messages[socialError] || "Social sign-in failed. Please try again."
+      );
+
+      return;
+    }
+
+    if (!socialCode || processedSocialCode.current === socialCode) {
+      return;
+    }
+
+    processedSocialCode.current = socialCode;
+
+    const exchangeCode = async () => {
+      try {
+        setIsLoading(true);
+        setErrorMessage("");
+
+        const response = await fetch(
+          `${API_BASE_URL}/auth/social/exchange`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "application/json",
+            },
+            body: JSON.stringify({
+              code: socialCode,
+            }),
+          }
+        );
+
+        const data = await response.json();
+        const authData = data.data ?? data;
+
+        if (!response.ok || !authData.token || !authData.user) {
+          throw new Error(
+            data.message || "Unable to complete social sign-in."
+          );
+        }
+
+        const token = String(authData.token);
+        const user = authData.user;
+
+        await AsyncStorage.setItem("auth_token", token);
+        await AsyncStorage.setItem("user", JSON.stringify(user));
+
+        // Find the user's classrooms.
+        try {
+          const classroomsResponse = await fetch(
+            `${API_BASE_URL}/classrooms`,
+            {
+              method: "GET",
+              headers: {
+                Accept: "application/json",
+                Authorization: `Bearer ${token}`,
+              },
+            }
+          );
+
+          const classroomsData = await classroomsResponse.json();
+
+          if (classroomsResponse.ok) {
+            const classrooms =
+              classroomsData.data?.data ??
+              classroomsData.data?.classrooms ??
+              classroomsData.classrooms ??
+              classroomsData.data ??
+              [];
+
+            if (Array.isArray(classrooms) && classrooms.length > 0) {
+              const firstClassroom = classrooms[0];
+
+              const classroomId =
+                firstClassroom.id ??
+                firstClassroom.classroom_id ??
+                firstClassroom.classroom?.id;
+
+              if (classroomId !== undefined && classroomId !== null) {
+                router.replace(`/classroom/${classroomId}`);
+                return;
+              }
+            }
+          }
+        } catch (classroomError) {
+          console.error(
+            "SOCIAL CLASSROOM LOOKUP ERROR:",
+            classroomError
+          );
+        }
+
+        router.replace("/dashboard");
+      } catch (error) {
+        console.error("SOCIAL LOGIN ERROR:", error);
+
+        setErrorMessage(
+          error instanceof Error
+            ? error.message
+            : "Unable to complete social sign-in."
+        );
+      } finally {
+        setIsLoading(false);
+      }
+    };
+
+    exchangeCode();
+  }, [socialCode, socialError]);
+
+  // =========================
+  // EMAIL AND PASSWORD LOGIN
   // =========================
 
   const handleLogin = async () => {
@@ -82,6 +223,7 @@ export default function LoginScreen() {
             data.message || "Unable to log in. Please try again."
           );
         }
+
         return;
       }
 
@@ -146,7 +288,6 @@ export default function LoginScreen() {
         console.error("CLASSROOM LOOKUP ERROR:", classroomError);
       }
 
-      // No classroom found (or the lookup was unavailable).
       router.replace("/dashboard");
     } catch (error) {
       console.error("LOGIN ERROR:", error);
@@ -157,6 +298,38 @@ export default function LoginScreen() {
     } finally {
       setIsLoading(false);
     }
+  };
+
+  // =========================
+  // GOOGLE SIGN-IN
+  // =========================
+
+  const handleGoogleLogin = () => {
+    if (Platform.OS !== "web") {
+      setErrorMessage(
+        "Google sign-in is currently available on the website."
+      );
+      return;
+    }
+
+    setErrorMessage("");
+    window.location.assign(`${API_ORIGIN}/auth/google/redirect`);
+  };
+
+  // =========================
+  // FACEBOOK SIGN-IN
+  // =========================
+
+  const handleFacebookLogin = () => {
+    if (Platform.OS !== "web") {
+      setErrorMessage(
+        "Facebook sign-in is currently available on the website."
+      );
+      return;
+    }
+
+    setErrorMessage("");
+    window.location.assign(`${API_ORIGIN}/auth/facebook/redirect`);
   };
 
   // =========================
@@ -329,20 +502,42 @@ export default function LoginScreen() {
                 )}
               </TouchableOpacity>
 
-              {/* OR */}
+              {/* SOCIAL SIGN-IN */}
 
               <View style={styles.orContainer}>
                 <View style={styles.orLine} />
-
-                <Text style={styles.orText}>OR</Text>
-
+                <Text style={styles.orText}>OR CONTINUE WITH</Text>
                 <View style={styles.orLine} />
               </View>
+
+              <TouchableOpacity
+                style={styles.socialButton}
+                onPress={handleGoogleLogin}
+                activeOpacity={0.8}
+                disabled={isLoading}
+              >
+                <Text style={styles.googleMark}>G</Text>
+                <Text style={styles.socialButtonText}>
+                  Continue with Google
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.socialButton}
+                onPress={handleFacebookLogin}
+                activeOpacity={0.8}
+                disabled={isLoading}
+              >
+                <Text style={styles.facebookMark}>f</Text>
+                <Text style={styles.socialButtonText}>
+                  Continue with Facebook
+                </Text>
+              </TouchableOpacity>
 
               {/* CREATE ACCOUNT */}
 
               <TouchableOpacity
-                style={styles.createButton}
+                style={[styles.createButton, { marginTop: 14 }]}
                 onPress={() => router.push("/register")}
                 activeOpacity={0.8}
                 disabled={isLoading}
@@ -630,6 +825,40 @@ const styles = StyleSheet.create({
     color: COLORS.secondaryText,
     marginHorizontal: 10,
     fontWeight: "600",
+  },
+
+  // SOCIAL SIGN-IN
+
+  socialButton: {
+    height: 46,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    backgroundColor: "#FFFFFF",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: 10,
+  },
+
+  socialButtonText: {
+    color: COLORS.text,
+    fontSize: 13,
+    fontWeight: "700",
+  },
+
+  googleMark: {
+    color: "#4285F4",
+    fontSize: 18,
+    fontWeight: "800",
+    marginRight: 12,
+  },
+
+  facebookMark: {
+    color: "#1877F2",
+    fontSize: 21,
+    fontWeight: "900",
+    marginRight: 12,
   },
 
   // CREATE ACCOUNT
