@@ -1046,7 +1046,7 @@ export default function ClassroomScreen() {
       return;
     }
     if (!isInstructor) return;
-    if (activityDueDate.trim() && !/^const isCorrectOption = isQuizAnswerCorrect(item, option);d{4}-\d{2}-\d{2}$/.test(activityDueDate.trim())) {
+    if (activityDueDate.trim() && !/^\d{4}-\d{2}-\d{2}$/.test(activityDueDate.trim())) {
       Alert.alert("Invalid due date", "Use YYYY-MM-DD format, for example 2026-12-20.");
       return;
     }
@@ -3721,10 +3721,34 @@ export default function ClassroomScreen() {
             ) : (
               <Text style={styles.activityFileHint}>Maximum file size: 20 MB. Students can open the attached file from the posted activity.</Text>
             )}
-            <View style={styles.postModalActions}>
-              <Pressable style={styles.postCancelButton} onPress={() => { setActivityModalVisible(false); setSelectedActivity(null); setActivityAttachment(null); setRemoveExistingAttachment(false); }}><Text style={styles.postCancelText}>Cancel</Text></Pressable>
-              <Pressable style={styles.postSubmitButton} onPress={selectedActivity ? updateActivity : createActivity} disabled={savingPost}><Text style={styles.postSubmitText}>{savingPost ? "Saving..." : selectedActivity ? "Save changes" : "Publish activity"}</Text></Pressable>
-            </View>
+           <View style={styles.postModalActions}>
+  <Pressable
+    style={styles.postCancelButton}
+    onPress={() => {
+      setActivityModalVisible(false);
+      setSelectedActivity(null);
+      setActivityAttachment(null);
+      setRemoveExistingAttachment(false);
+    }}
+  >
+    <Text style={styles.postCancelText}>Cancel</Text>
+  </Pressable>
+
+  <Pressable
+    style={styles.postSubmitButton}
+    onPress={() => {
+      console.log("Publish Activity button clicked");
+      console.log("Instructor:", isInstructor);
+      console.log("Saving:", savingPost);
+      createActivity();
+    }}
+    disabled={savingPost}
+  >
+    <Text style={styles.postSubmitText}>
+      {savingPost ? "Saving..." : "Publish activity"}
+    </Text>
+  </Pressable>
+</View>
           </View>
         </View>
       </Modal>
