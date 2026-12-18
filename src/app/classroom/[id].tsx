@@ -828,7 +828,14 @@ export default function ClassroomScreen() {
       if (!response.ok) {
         throw new Error(data.message || "Unable to load materials.");
       }
-
+      console.log(
+        "MATERIALS FROM API:",
+        data.materials?.map((item: any) => ({
+        id: item.id,
+        name: item.original_name,
+        file_path: item.file_path,
+     }))
+  );
       setMaterials(data.materials || []);
     } catch (err) {
       console.error("Material loading error:", err);
