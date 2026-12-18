@@ -1042,12 +1042,29 @@ export default function ClassroomScreen() {
 
   async function createActivity() {
     if (!selectedSubject || !activityTitle.trim() || !activityDescription.trim()) {
-      Alert.alert("Missing information", "Enter an activity title and instructions.");
+      if (Platform.OS === "web") {
+        window.alert("Enter an activity title and instructions.");
+      } else {
+        Alert.alert("Missing information", "Enter an activity title and instructions.");
+      }
       return;
     }
-    if (!isInstructor) return;
+    // Keep the existing instructor-only permission check, but show feedback
+    // instead of silently returning if the classroom ownership check fails.
+    if (!isInstructor) {
+      if (Platform.OS === "web") {
+        window.alert("Only the instructor who created this classroom can publish activities.");
+      } else {
+        Alert.alert("Permission denied", "Only the instructor who created this classroom can publish activities.");
+      }
+      return;
+    }
     if (activityDueDate.trim() && !/^\d{4}-\d{2}-\d{2}$/.test(activityDueDate.trim())) {
-      Alert.alert("Invalid due date", "Use YYYY-MM-DD format, for example 2026-12-20.");
+      if (Platform.OS === "web") {
+        window.alert("Use YYYY-MM-DD format for the due date, for example 2026-12-20.");
+      } else {
+        Alert.alert("Invalid due date", "Use YYYY-MM-DD format, for example 2026-12-20.");
+      }
       return;
     }
     try {
@@ -1096,16 +1113,23 @@ export default function ClassroomScreen() {
         loadClassroomPosts(selectedSubject.id),
         loadMaterials(selectedSubject.id),
       ]);
-      Alert.alert(
-        "Activity published",
-        activityAttachment
-          ? attachmentSavedToMaterials
-            ? "Your activity was published, and its attached file was also saved in Class Materials for students to study."
-            : "Your activity was published, but its file could not be copied to Class Materials. Please upload it there separately."
-          : "Students in this classroom can now view the activity and deadline."
-      );
+      const successMessage = activityAttachment
+        ? attachmentSavedToMaterials
+          ? "Your activity was published, and its attached file was also saved in Class Materials for students to study."
+          : "Your activity was published, but its file could not be copied to Class Materials. Please upload it there separately."
+        : "Students in this classroom can now view the activity and deadline.";
+      if (Platform.OS === "web") {
+        window.alert(`Activity published. ${successMessage}`);
+      } else {
+        Alert.alert("Activity published", successMessage);
+      }
     } catch (err) {
-      Alert.alert("Unable to publish", err instanceof Error ? err.message : "Please try again.");
+      const errorMessage = err instanceof Error ? err.message : "Please try again.";
+      if (Platform.OS === "web") {
+        window.alert(`Unable to publish activity: ${errorMessage}`);
+      } else {
+        Alert.alert("Unable to publish", errorMessage);
+      }
     } finally {
       setSavingPost(false);
     }
@@ -3735,17 +3759,12 @@ export default function ClassroomScreen() {
   </Pressable>
 
   <Pressable
-    style={styles.postSubmitButton}
-    onPress={() => {
-      console.log("Publish Activity button clicked");
-      console.log("Instructor:", isInstructor);
-      console.log("Saving:", savingPost);
-      createActivity();
-    }}
+    style={[styles.postSubmitButton, savingPost && { opacity: 0.5 }]}
+    onPress={selectedActivity ? updateActivity : createActivity}
     disabled={savingPost}
   >
     <Text style={styles.postSubmitText}>
-      {savingPost ? "Saving..." : "Publish activity"}
+      {savingPost ? "Saving..." : selectedActivity ? "Save changes" : "Publish activity"}
     </Text>
   </Pressable>
 </View>
